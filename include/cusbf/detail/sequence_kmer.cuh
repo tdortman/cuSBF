@@ -88,6 +88,89 @@ __device__ __forceinline__ uint64_t advance_packed_kmer(uint64_t packed, uint8_t
            packedWindowMask<Config, K>();
 }
 
+/// @brief Packs the @p Count consecutive k-mers starting at tile offset @p start.
+template <typename Config, uint32_t Count>
+__device__ __forceinline__ void
+pack_consecutive_kmers_from_tile(const uint8_t* tile, uint64_t start, uint64_t* kmers) {
+    kmers[0] = pack_kmer_from_tile<Config, Config::k>(tile, start);
+    _Pragma("unroll")
+    for (uint32_t i = 1; i < Count; ++i) {
+        kmers[i] =
+            advance_packed_kmer<Config, Config::k>(kmers[i - 1], tile[start + i + Config::k - 1]);
+    }
+}
+
+/**
+ * @brief Minimizer hashes of @p Count consecutive k-mers.
+ *
+ * Equal to @ref packed_kmer_minimizer_hash per k-mer, but hashes each of the
+ * @c minimizerSpan + Count - 1 m-mers once and shares the minimum over the
+ * m-mers that lie in every window.
+ */
+template <typename Config, uint32_t Count>
+__device__ __forceinline__ void
+consecutive_kmer_minimizer_hashes(const uint64_t* kmers, uint64_t* minimizers) {
+    constexpr uint32_t span = Config::minimizerSpan;
+    uint64_t h[span + Count - 1];
+    _Pragma("unroll")
+    for (uint32_t p = 0; p < span; ++p) {
+        h[p] = minimizer_hash64(extractPackedSubwindow<Config, Config::m, Config::k>(kmers[0], p));
+    }
+    _Pragma("unroll")
+    for (uint32_t i = 1; i < Count; ++i) {
+        h[span - 1 + i] = minimizer_hash64(
+            extractPackedSubwindow<Config, Config::m, Config::k>(kmers[i], span - 1)
+        );
+    }
+
+    if constexpr (span >= Count) {
+        // Window i covers h[i, Count - 1) + h[Count - 1, span) + h[span, span + i).
+        uint64_t common = h[Count - 1];
+        _Pragma("unroll")
+        for (uint32_t p = Count; p < span; ++p) {
+            common = min(common, h[p]);
+        }
+        uint64_t head[Count];
+        head[Count - 1] = kInvalidHash;
+        _Pragma("unroll")
+        for (uint32_t i = Count - 1; i > 0; --i) {
+            head[i - 1] = min(head[i], h[i - 1]);
+        }
+        uint64_t tail = kInvalidHash;
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < Count; ++i) {
+            if (i > 0) {
+                tail = min(tail, h[span + i - 1]);
+            }
+            minimizers[i] = min(common, min(head[i], tail));
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < Count; ++i) {
+            minimizers[i] = kInvalidHash;
+            _Pragma("unroll")
+            for (uint32_t p = 0; p < span; ++p) {
+                minimizers[i] = min(minimizers[i], h[i + p]);
+            }
+        }
+    }
+}
+
+/// @brief Bloom hashes of the @c findereSpan + Count - 1 s-mers of @p Count consecutive k-mers.
+template <typename Config, uint32_t Count>
+__device__ __forceinline__ void
+consecutive_kmer_smer_hashes(const uint64_t* kmers, uint64_t* smer_hashes) {
+    constexpr uint32_t span = Config::findereSpan;
+    _Pragma("unroll")
+    for (uint32_t p = 0; p < span; ++p) {
+        smer_hashes[p] = packed_kmer_smer_hash<Config>(kmers[0], p);
+    }
+    _Pragma("unroll")
+    for (uint32_t i = 1; i < Count; ++i) {
+        smer_hashes[span - 1 + i] = packed_kmer_smer_hash<Config>(kmers[i], span - 1);
+    }
+}
+
 /// @brief True when no symbol in the k-mer window is the alphabet invalid sentinel.
 template <typename Config>
 __device__ __forceinline__ bool kmer_is_valid(const uint8_t* tile, uint64_t start) {

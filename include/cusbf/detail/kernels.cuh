@@ -55,9 +55,14 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
         thread_offset, block_kmers, block_all_valid, sequence_tile
     );
 
-    uint64_t packed_kmer = pack_kmer_from_tile<Config, Config::k>(sequence_tile, thread_offset);
-    filter_ref<Config> ref;
+    uint64_t kmers[k_stride];
+    pack_consecutive_kmers_from_tile<Config, k_stride>(sequence_tile, thread_offset, kmers);
+    uint64_t minimizer_hashes[k_stride];
+    consecutive_kmer_minimizer_hashes<Config, k_stride>(kmers, minimizer_hashes);
+    uint64_t smer_hashes[Config::findereSpan + k_stride - 1];
+    consecutive_kmer_smer_hashes<Config, k_stride>(kmers, smer_hashes);
 
+    _Pragma("unroll")
     for (uint32_t s = 0; s < k_stride; ++s) {
         const uint64_t local_idx = thread_offset + s;
         if (local_idx >= block_kmers) {
@@ -65,26 +70,17 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
         }
 
         const uint64_t kmer_index = block_start_kmer + local_idx;
-
-        if (s > 0) {
-            packed_kmer = advance_packed_kmer<Config, Config::k>(
-                packed_kmer, sequence_tile[local_idx + Config::k - 1]
-            );
-        }
-
         if (!(kmer_valid_mask & (1u << s))) {
             output[kmer_index] = 0;
             continue;
         }
 
-        const uint64_t minimizer_hash = packed_kmer_minimizer_hash<Config>(packed_kmer);
-        const uint64_t shard_idx = filter_ref<Config>::shard_index(minimizer_hash, num_shards);
-
+        const uint64_t shard_idx = filter_ref<Config>::shard_index(minimizer_hashes[s], num_shards);
         uint64_t w[4];
         load_shard_words4<Config>(shards, shard_idx, w);
 
-        const bool present = ref.sectorized_contains_packed_kmer(packed_kmer, w);
-        output[kmer_index] = present;
+        output[kmer_index] =
+            filter_ref<Config>::sectorized_contains_smer_hashes(smer_hashes + s, w);
     }
 }
 
@@ -168,7 +164,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
  * Threads stride @c kContainsSequenceStride k-mers and each lane loads its own shard.
  */
 template <typename Config>
-__global__ __launch_bounds__(Config::cudaBlockSize, 6) void contains_sequence_kmers_kernel(
+__global__ __launch_bounds__(Config::cudaBlockSize, 5) void contains_sequence_kmers_kernel(
     const char* sequence,
     uint64_t num_kmers,
     const filter_block<Config>* shards,
@@ -250,7 +246,7 @@ __global__ void insert_sequence_kmers_kernel(
  * @brief Query kernel for a dense packed symbol buffer (@ref DensePackedKmerInput).
  */
 template <typename Config>
-__global__ __launch_bounds__(Config::cudaBlockSize, 6) void contains_dense_packed_kmers_kernel(
+__global__ __launch_bounds__(Config::cudaBlockSize, 5) void contains_dense_packed_kmers_kernel(
     const uint64_t* words,
     uint64_t num_kmers,
     const filter_block<Config>* shards,

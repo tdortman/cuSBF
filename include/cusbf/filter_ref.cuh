@@ -75,16 +75,28 @@ class filter_ref {
             if (!present) {
                 break;
             }
-            const uint64_t smer_hash =
-                detail::packed_kmer_smer_hash<Config>(packed_kmer, smer_offset);
-            detail::forEachHashIndex<Config>(
-                [&]<uint64_t HashIndex>(std::integral_constant<uint64_t, HashIndex>) {
-                    constexpr uint64_t s = HashIndex % Config::blockWordCount;
-                    const uint64_t bit_pos =
-                        block_type::template sectorizedBitAddress<HashIndex>(smer_hash);
-                    present &= ((shard_words[s] >> bit_pos) & 1) != 0;
-                }
+            present = smer_bits_set(
+                detail::packed_kmer_smer_hash<Config>(packed_kmer, smer_offset), shard_words
             );
+        }
+        return present;
+    }
+
+    /**
+     * @brief Tests sectorized membership from precomputed findere s-mer hashes.
+     *
+     * @param smer_hashes  The @ref Config::findereSpan s-mer hashes of one k-mer, in order.
+     * @param shard_words  Four 64-bit words of the target shard.
+     */
+    [[nodiscard]] __device__ static bool
+    sectorized_contains_smer_hashes(const uint64_t* smer_hashes, const uint64_t* shard_words) {
+        bool present = true;
+        _Pragma("unroll")
+        for (uint64_t smer_offset = 0; smer_offset < Config::findereSpan; ++smer_offset) {
+            if (!present) {
+                break;
+            }
+            present = smer_bits_set(smer_hashes[smer_offset], shard_words);
         }
         return present;
     }
@@ -111,6 +123,21 @@ class filter_ref {
     }
 
    private:
+    /// @brief True when every Bloom bit of @p smer_hash is set in @p shard_words.
+    [[nodiscard]] __device__ static bool
+    smer_bits_set(uint64_t smer_hash, const uint64_t* shard_words) {
+        bool present = true;
+        detail::forEachHashIndex<Config>(
+            [&]<uint64_t HashIndex>(std::integral_constant<uint64_t, HashIndex>) {
+                constexpr uint64_t s = HashIndex % Config::blockWordCount;
+                const uint64_t bit_pos =
+                    block_type::template sectorizedBitAddress<HashIndex>(smer_hash);
+                present &= ((shard_words[s] >> bit_pos) & 1) != 0;
+            }
+        );
+        return present;
+    }
+
     block_type* blocks_{};
     uint64_t num_blocks_{};
 };
