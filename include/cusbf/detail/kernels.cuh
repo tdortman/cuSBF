@@ -3,6 +3,8 @@
 #include <cuda/__cmath/ceil_div.h>
 #include <cuda_runtime.h>
 
+#include <cub/warp/warp_reduce.cuh>
+
 #include <cstdint>
 
 #include <cusbf/config.cuh>
@@ -179,21 +181,15 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
     }
 
     // A single-run lane that joins the previous lane extends its segment of last runs.
-    // Each segment head ORs in the runs up to its segment end with a shuffle suffix scan.
+    // Each segment head receives the OR of the runs in its segment.
+    using WarpReduceWord = cub::WarpReduce<uint64_t>;
+    __shared__ typename WarpReduceWord::TempStorage reduce_storage[Config::cudaBlockSize / 32][4];
     const bool segment_head = !(single_run && joins_prev);
-    const uint32_t later_heads =
-        __ballot_sync(full_warp, segment_head) & ~(full_warp >> (31u - lane));
-    const uint32_t segment_end = later_heads != 0 ? __ffs(later_heads) - 2 : 31u;
-    const uint32_t max_segment_lanes =
-        __reduce_max_sync(full_warp, segment_head ? segment_end - lane + 1 : 0u);
-    for (uint32_t offset = 1; offset < max_segment_lanes; offset *= 2) {
-        _Pragma("unroll")
-        for (uint32_t w = 0; w < 4; ++w) {
-            const uint64_t later = __shfl_down_sync(full_warp, run[w], offset);
-            if (lane + offset <= segment_end) {
-                run[w] |= later;
-            }
-        }
+    const uint32_t warp_idx = threadIdx.x / 32u;
+    _Pragma("unroll")
+    for (uint32_t w = 0; w < 4; ++w) {
+        run[w] = WarpReduceWord(reduce_storage[warp_idx][w])
+                     .HeadSegmentedReduce(run[w], segment_head, BitwiseOr<uint64_t>{});
     }
     if (segment_head) {
         sink(run_shard, run);
