@@ -21,6 +21,9 @@ struct BitwiseOr {
 /// @brief K-mers processed per query thread per inner loop iteration.
 inline constexpr uint32_t kContainsSequenceStride = 4;
 
+/// @brief K-mers processed per insert thread.
+inline constexpr uint32_t kInsertSequenceStride = 4;
+
 /// @brief Sentinel hash value indicating "no valid minimizer found".
 inline constexpr uint64_t kInvalidHash = std::numeric_limits<uint64_t>::max();
 

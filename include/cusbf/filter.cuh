@@ -1753,7 +1753,8 @@ class filter {
             return Err(Error::invalid_argument("dense packed span is too small for num_symbols"));
         }
 
-        const uint64_t gridSize = cuda::ceil_div(numKmers, Config::cudaBlockSize);
+        const uint64_t gridSize =
+            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kInsertSequenceStride);
         detail::insert_dense_packed_kmers_kernel<Config>
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
                 input.words.data(),
@@ -1809,7 +1810,8 @@ class filter {
         if (numKmers == 0) {
             return {};
         }
-        const uint64_t gridSize = cuda::ceil_div(numKmers, Config::cudaBlockSize);
+        const uint64_t gridSize =
+            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kInsertSequenceStride);
 
         detail::insert_sequence_kmers_kernel<Config>
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
