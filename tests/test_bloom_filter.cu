@@ -1,5 +1,6 @@
 #include <thrust/device_vector.h>
 #include <array>
+#include <random>
 #include <string>
 
 #include <cusbf/dense_packed.hpp>
@@ -419,4 +420,97 @@ TEST_F(BloomFilterTest, DeviceRecordBatchQueryMatchesHostContains) {
     for (size_t i = 13; i < 21; ++i) {
         EXPECT_EQ(hits[i], 1) << "record 2 k-mer " << i;
     }
+}
+
+namespace {
+
+using PaperConfig = cusbf::Config<31, 28, 16, 4>;
+
+std::string randomDna(uint64_t length, uint64_t seed, uint64_t invalid_every) {
+    constexpr std::array<char, 4> bases{'A', 'C', 'G', 'T'};
+    std::mt19937_64 rng(seed);
+    std::string sequence(length, 'A');
+    for (char& base : sequence) {
+        const uint64_t r = rng();
+        base = invalid_every != 0 && r % invalid_every == 0 ? 'N' : bases[r >> 62];
+    }
+    return sequence;
+}
+
+/// Smallest filter that takes the region-grouped insert path: eight times the L2 size.
+uint64_t regionInsertFilterBits() {
+    int device = 0;
+    int l2_bytes = 0;
+    CUSBF_CUDA_CALL(cudaGetDevice(&device));
+    CUSBF_CUDA_CALL(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device));
+    return cuda::std::bit_ceil(uint64_t{8} * 8 * static_cast<uint64_t>(l2_bytes));
+}
+
+}  // namespace
+
+// Seven k-mers per shard in one batch take the region path in two chunks with a ragged
+// tail. Slices of one k-mer per shard stay on the direct path.
+TEST_F(BloomFilterTest, RegionGroupedInsertMatchesDirectInsert) {
+    const uint64_t filter_bits = regionInsertFilterBits();
+    const uint64_t shards = filter_bits / PaperConfig::filterBlockBits;
+    const uint64_t num_kmers = 7 * shards + 12345;
+    const std::string sequence = randomDna(num_kmers + PaperConfig::k - 1, 1, 1000);
+    const std::string negatives = randomDna(uint64_t{1} << 20, 2, 0);
+    const thrust::device_vector<char> d_sequence(sequence.begin(), sequence.end());
+    const char* d_bases = thrust::raw_pointer_cast(d_sequence.data());
+
+    cusbf::filter<PaperConfig> grouped(filter_bits);
+    (void)CUSBF_UNWRAP(
+        grouped.insert_sequence_async(cusbf::device_span<const char>{d_bases, sequence.size()})
+    );
+
+    cusbf::filter<PaperConfig> direct(filter_bits);
+    for (uint64_t first = 0; first < num_kmers; first += shards) {
+        const uint64_t kmers = std::min(shards, num_kmers - first);
+        (void)CUSBF_UNWRAP(direct.insert_sequence_async(
+            cusbf::device_span<const char>{d_bases + first, kmers + PaperConfig::k - 1}
+        ));
+    }
+    CUSBF_CUDA_CALL(cudaDeviceSynchronize());
+
+    EXPECT_EQ(grouped.load_factor(), direct.load_factor());
+    EXPECT_EQ(
+        CUSBF_UNWRAP(grouped.contains_sequence(negatives)),
+        CUSBF_UNWRAP(direct.contains_sequence(negatives))
+    );
+
+    const auto hits = CUSBF_UNWRAP(grouped.contains_sequence(sequence));
+    ASSERT_EQ(hits.size(), num_kmers);
+    uint64_t next_valid_start = 0;
+    uint64_t false_negatives = 0;
+    for (uint64_t i = 0; i < sequence.size(); ++i) {
+        if (sequence[i] == 'N') {
+            next_valid_start = i + 1;
+        } else if (i + 1 >= next_valid_start + PaperConfig::k) {
+            false_negatives += hits[i + 1 - PaperConfig::k] == 0;
+        }
+    }
+    EXPECT_EQ(false_negatives, 0);
+}
+
+// Region chunks start at dense-packed word boundaries, compare against the byte path.
+TEST_F(BloomFilterTest, RegionGroupedDensePackedInsertMatchesByteSequenceInsert) {
+    const uint64_t filter_bits = regionInsertFilterBits();
+    const uint64_t shards = filter_bits / PaperConfig::filterBlockBits;
+    const uint64_t num_kmers = 7 * shards + 12345;
+    const std::string sequence = randomDna(num_kmers + PaperConfig::k - 1, 3, 0);
+    const std::string negatives = randomDna(uint64_t{1} << 20, 4, 0);
+    const std::vector<uint64_t> packed = cusbf::pack_dense_sequence<PaperConfig>(sequence);
+
+    cusbf::filter<PaperConfig> dense(filter_bits);
+    (void)CUSBF_UNWRAP(dense.insert_dense_packed(packed, sequence.size()));
+    cusbf::filter<PaperConfig> bytes(filter_bits);
+    (void)CUSBF_UNWRAP(bytes.insert_sequence(sequence));
+
+    EXPECT_EQ(dense.load_factor(), bytes.load_factor());
+    EXPECT_EQ(
+        CUSBF_UNWRAP(dense.contains_sequence(negatives)),
+        CUSBF_UNWRAP(bytes.contains_sequence(negatives))
+    );
+    EXPECT_TRUE(allOnes(CUSBF_UNWRAP(dense.contains_sequence(sequence))));
 }

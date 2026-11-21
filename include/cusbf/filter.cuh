@@ -63,6 +63,11 @@ namespace cusbf {
  * FASTX and record-batch paths inject alphabet separator bytes between
  * records so cross-record k-mers are never formed.
  *
+ * Inserts of at least four k-mers per shard into a filter of eight or more times
+ * the device L2 size are grouped by filter region first. The first such insert
+ * allocates 40 B of scratch per shard (1.25 times the filter size) when half of
+ * the free device memory covers it, and keeps it for later inserts.
+ *
  * @tparam Config Compile-time filter configuration (@ref cusbf::Config).
  */
 template <typename Config>
@@ -116,6 +121,11 @@ class filter {
           ),
           filter_bits_(num_shards_ * Config::filterBlockBits),
           d_shards_(num_shards_) {
+        int device = 0;
+        int l2_cache_bytes = 0;
+        CUSBF_CUDA_CALL(cudaGetDevice(&device));
+        CUSBF_CUDA_CALL(cudaDeviceGetAttribute(&l2_cache_bytes, cudaDevAttrL2CacheSize, device));
+        l2_cache_bytes_ = static_cast<uint64_t>(l2_cache_bytes);
         CUSBF_UNWRAP(clear());
     }
 
@@ -838,6 +848,12 @@ class filter {
 
     thrust::device_vector<block_type> d_shards_;
     mutable detail::FastxPipelineState fastx_state_;
+    uint64_t l2_cache_bytes_{};
+    /// Region-grouped insert scratch, see @ref region_insert_chunk_kmers.
+    thrust::device_vector<detail::region_record> d_region_records_;
+    thrust::device_vector<uint32_t> d_region_counts_;
+    /// Recorded after each region-grouped insert, later ones wait on it before reusing scratch.
+    cuda::event region_scratch_idle_{cuda::no_init};
 
     /**
      * @brief Validates record byte ranges against a device-resident sequence.
@@ -1753,17 +1769,21 @@ class filter {
             return Err(Error::invalid_argument("dense packed span is too small for num_symbols"));
         }
 
-        const uint64_t gridSize =
-            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kInsertSequenceStride);
-        detail::insert_dense_packed_kmers_kernel<Config>
-            <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                input.words.data(),
-                numKmers,
-                thrust::raw_pointer_cast(d_shards_.data()),
-                num_shards_
-            );
-        CUSBF_CUDA_TRY(cudaGetLastError());
-        return {};
+        constexpr uint64_t symbols_per_word = detail::dense_packed_symbols_per_word<Config>();
+        return insert_kmer_ranges(
+            numKmers, stream, [&](uint64_t first_kmer, uint64_t range_kmers, const auto& sink) {
+                const uint64_t gridSize = cuda::ceil_div(
+                    range_kmers, Config::cudaBlockSize * detail::kInsertSequenceStride
+                );
+                detail::insert_dense_packed_kmers_kernel<Config>
+                    <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
+                        input.words.data() + first_kmer / symbols_per_word,
+                        range_kmers,
+                        num_shards_,
+                        sink
+                    );
+            }
+        );
     }
 
     Result<void> launch_contains_dense_packed(
@@ -1810,17 +1830,104 @@ class filter {
         if (numKmers == 0) {
             return {};
         }
-        const uint64_t gridSize =
-            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kInsertSequenceStride);
+        return insert_kmer_ranges(
+            numKmers, stream, [&](uint64_t first_kmer, uint64_t range_kmers, const auto& sink) {
+                const uint64_t gridSize = cuda::ceil_div(
+                    range_kmers, Config::cudaBlockSize * detail::kInsertSequenceStride
+                );
+                detail::insert_sequence_kmers_kernel<Config>
+                    <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
+                        input.sequence.data() + first_kmer * Config::symbolWidth,
+                        range_kmers,
+                        num_shards_,
+                        sink
+                    );
+            }
+        );
+    }
 
-        detail::insert_sequence_kmers_kernel<Config>
-            <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                input.sequence.data(),
-                numKmers,
-                thrust::raw_pointer_cast(d_shards_.data()),
-                num_shards_
+    /**
+     * @brief K-mers per region-grouped insert pass, or 0 to insert directly.
+     *
+     * Region grouping pays off in a filter several times larger than L2 once a batch
+     * holds about four k-mers per shard, so that runs on the same shard merge in L2.
+     * Below that the scatter pass costs more than the random shard accesses it saves.
+     * The record scratch (one 40 B @ref detail::region_record per shard) is allocated on
+     * first use and kept, and is skipped when it would not fit in free device memory.
+     */
+    [[nodiscard]] Result<uint64_t> region_insert_chunk_kmers(uint64_t numKmers) {
+        constexpr uint64_t min_l2_multiple = 8;
+        constexpr uint64_t min_kmers_per_shard = 4;
+        const uint64_t filter_bytes = num_shards_ * sizeof(block_type);
+        if (filter_bytes < min_l2_multiple * l2_cache_bytes_ ||
+            numKmers < min_kmers_per_shard * num_shards_ ||
+            num_shards_ < (uint64_t{1} << detail::kRegionShardBits)) {
+            return 0;
+        }
+
+        if (d_region_records_.size() != num_shards_) {
+            const uint64_t scratch_bytes = num_shards_ * sizeof(detail::region_record);
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            CUSBF_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+            if (scratch_bytes > free_bytes / 2) {
+                return 0;
+            }
+            cudaEvent_t scratch_idle = nullptr;
+            CUSBF_CUDA_TRY(cudaEventCreateWithFlags(&scratch_idle, cudaEventDisableTiming));
+            region_scratch_idle_ = cuda::event::from_native_handle(scratch_idle);
+            d_region_records_.resize(num_shards_);
+            d_region_counts_.resize(num_shards_ >> detail::kRegionShardBits);
+        }
+
+        // Runs average about (minimizerSpan + 1) / 2 k-mers. Filling 3/4 of the slots on
+        // average leaves headroom for uneven regions, and overflowing runs go direct.
+        constexpr uint64_t align = detail::dense_packed_symbols_per_word<Config>() *
+                                   Config::cudaBlockSize * detail::kInsertSequenceStride;
+        const uint64_t chunk_kmers = num_shards_ * (Config::minimizerSpan + 1) / 2 * 3 / 4;
+        return std::max(align, chunk_kmers / align * align);
+    }
+
+    /**
+     * @brief Inserts @p numKmers k-mers through @p launch_insert, region-grouped when it pays.
+     *
+     * @p launch_insert(first_kmer, range_kmers, sink) launches the insert kernel for one
+     * k-mer range. @p first_kmer is a multiple of the dense-packed symbols per word.
+     */
+    template <typename LaunchInsert>
+    Result<void>
+    insert_kmer_ranges(uint64_t numKmers, cuda::stream_ref stream, LaunchInsert&& launch_insert) {
+        auto* shards = thrust::raw_pointer_cast(d_shards_.data());
+        const uint64_t chunk_kmers = CUSBF_TRY(region_insert_chunk_kmers(numKmers));
+        if (chunk_kmers == 0) {
+            launch_insert(0, numKmers, detail::direct_run_sink<Config>{shards});
+            CUSBF_CUDA_TRY(cudaGetLastError());
+            return {};
+        }
+
+        const uint64_t regions = d_region_counts_.size();
+        const uint32_t region_capacity = 1u << detail::kRegionShardBits;
+        const detail::region_run_sink<Config> sink{
+            shards,
+            thrust::raw_pointer_cast(d_region_records_.data()),
+            thrust::raw_pointer_cast(d_region_counts_.data()),
+            region_capacity,
+        };
+        // Inserts on other streams may still be using the shared scratch.
+        CUSBF_CUDA_TRY(cudaStreamWaitEvent(stream.get(), region_scratch_idle_.get()));
+        for (uint64_t first_kmer = 0; first_kmer < numKmers; first_kmer += chunk_kmers) {
+            CUSBF_CUDA_TRY(
+                cudaMemsetAsync(sink.region_counts, 0, regions * sizeof(uint32_t), stream.get())
             );
-        CUSBF_CUDA_TRY(cudaGetLastError());
+            launch_insert(first_kmer, std::min(chunk_kmers, numKmers - first_kmer), sink);
+            detail::apply_region_records_kernel<Config>
+                <<<regions * detail::kRegionApplyBlocks,
+                   detail::kRegionApplyBlockSize,
+                   0,
+                   stream.get()>>>(shards, sink.records, sink.region_counts, region_capacity);
+            CUSBF_CUDA_TRY(cudaGetLastError());
+        }
+        CUSBF_CUDA_TRY(cudaEventRecord(region_scratch_idle_.get(), stream.get()));
         return {};
     }
 

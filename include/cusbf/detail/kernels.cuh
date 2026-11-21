@@ -9,6 +9,7 @@
 #include <cusbf/detail/dense_packed.cuh>
 #include <cusbf/detail/filter_common.cuh>
 #include <cusbf/detail/filter_impl.cuh>
+#include <cusbf/detail/region_insert.cuh>
 #include <cusbf/detail/sequence_kmer.cuh>
 #include <cusbf/filter_ref.cuh>
 
@@ -98,19 +99,19 @@ __device__ __forceinline__ void add_kmer_word_masks(const uint64_t* smer_hashes,
  *
  * Each thread inserts @p k_stride consecutive k-mers and ORs same-shard neighbours
  * into one run. Runs that cross a lane boundary are merged across the warp, so each
- * run of consecutive same-shard k-mers in a warp costs one group of atomics.
+ * run of consecutive same-shard k-mers in a warp reaches @p sink once, as its shard
+ * index and four word masks (@ref direct_run_sink or @ref region_run_sink).
  * Used by both byte-sequence and dense-packed symbol kernels.
  */
-template <typename Config, uint32_t k_stride>
+template <typename Config, uint32_t k_stride, typename Sink>
 __device__ __forceinline__ void insert_kmers_from_symbol_tile(
     const uint8_t* sequence_tile,
     uint64_t block_kmers,
     bool block_all_valid,
-    filter_block<Config>* shards,
-    uint64_t num_shards
+    uint64_t num_shards,
+    const Sink& sink
 ) {
     constexpr uint32_t full_warp = 0xFFFFFFFFu;
-    const filter_ref<Config> ref;
 
     // Lanes past the block's k-mers keep empty masks but still join the warp collectives.
     const uint64_t thread_offset = static_cast<uint64_t>(threadIdx.x) * k_stride;
@@ -146,7 +147,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
                     first[w] = run[w];
                 }
             } else {
-                ref.apply_word_masks(shards[run_shard], run[0], run[1], run[2], run[3]);
+                sink(run_shard, run);
             }
             run_shard = shard;
             _Pragma("unroll")
@@ -174,7 +175,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
         }
     }
     if (!single_run && !joins_prev) {
-        ref.apply_word_masks(shards[first_shard], first[0], first[1], first[2], first[3]);
+        sink(first_shard, first);
     }
 
     // A single-run lane that joins the previous lane extends its segment of last runs.
@@ -195,7 +196,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
         }
     }
     if (segment_head) {
-        ref.apply_word_masks(shards[run_shard], run[0], run[1], run[2], run[3]);
+        sink(run_shard, run);
     }
 }
 
@@ -245,14 +246,14 @@ __global__ __launch_bounds__(Config::cudaBlockSize, 5) void contains_sequence_km
  * @brief Insert kernel: sectorized Bloom updates grouped by minimizer shard.
  *
  * Threads stride @c kInsertSequenceStride k-mers, consecutive k-mers targeting the same
- * shard in a warp share one group of atomics.
+ * shard in a warp reach @p sink as one run.
  */
-template <typename Config>
+template <typename Config, typename Sink>
 __global__ void insert_sequence_kmers_kernel(
     const char* sequence,
     uint64_t num_kmers,
-    filter_block<Config>* shards,
-    uint64_t num_shards
+    uint64_t num_shards,
+    Sink sink
 ) {
     constexpr uint32_t k_stride = kInsertSequenceStride;
     constexpr uint64_t sequence_tile_bases = Config::cudaBlockSize * k_stride + Config::k - 1;
@@ -272,7 +273,7 @@ __global__ void insert_sequence_kmers_kernel(
         prepare_sequence_hash_tiles<Config>(sequence, block_start_kmer, block_kmers, sequence_tile);
 
     insert_kmers_from_symbol_tile<Config, k_stride>(
-        sequence_tile, block_kmers, block_all_valid, shards, num_shards
+        sequence_tile, block_kmers, block_all_valid, num_shards, sink
     );
 }
 
@@ -321,12 +322,12 @@ __global__ __launch_bounds__(Config::cudaBlockSize, 5) void contains_dense_packe
 /**
  * @brief Insert kernel for a dense packed symbol buffer (@ref DensePackedKmerInput).
  */
-template <typename Config>
+template <typename Config, typename Sink>
 __global__ void insert_dense_packed_kmers_kernel(
     const uint64_t* words,
     uint64_t num_kmers,
-    filter_block<Config>* shards,
-    uint64_t num_shards
+    uint64_t num_shards,
+    Sink sink
 ) {
     constexpr uint32_t k_stride = kInsertSequenceStride;
     constexpr uint64_t sequence_tile_bases = Config::cudaBlockSize * k_stride + Config::k - 1;
@@ -349,7 +350,7 @@ __global__ void insert_dense_packed_kmers_kernel(
     );
 
     insert_kmers_from_symbol_tile<Config, k_stride>(
-        sequence_tile, block_kmers, block_all_valid, shards, num_shards
+        sequence_tile, block_kmers, block_all_valid, num_shards, sink
     );
 }
 
