@@ -78,20 +78,10 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
         }
 
         const uint64_t minimizer_hash = packed_kmer_minimizer_hash<Config>(packed_kmer);
-
-        const auto shard_idx =
-            static_cast<uint32_t>(filter_ref<Config>::shard_index(minimizer_hash, num_shards));
-        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, shard_idx);
-        const int leader = __ffs(static_cast<int>(peers)) - 1;
+        const uint64_t shard_idx = filter_ref<Config>::shard_index(minimizer_hash, num_shards);
 
         uint64_t w[4];
-        if (static_cast<int>(threadIdx.x & 31u) == leader) {
-            load_shard_words4<Config>(shards, shard_idx, w);
-        }
-        w[0] = __shfl_sync(peers, w[0], leader);
-        w[1] = __shfl_sync(peers, w[1], leader);
-        w[2] = __shfl_sync(peers, w[2], leader);
-        w[3] = __shfl_sync(peers, w[3], leader);
+        load_shard_words4<Config>(shards, shard_idx, w);
 
         const bool present = ref.sectorized_contains_packed_kmer(packed_kmer, w);
         output[kmer_index] = present;
@@ -175,7 +165,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
 /**
  * @brief Query kernel: one byte per k-mer (1 = present, 0 = absent or invalid).
  *
- * Threads stride @c kContainsSequenceStride k-mers, warps sharing a shard load it once.
+ * Threads stride @c kContainsSequenceStride k-mers and each lane loads its own shard.
  */
 template <typename Config>
 __global__ __launch_bounds__(Config::cudaBlockSize, 6) void contains_sequence_kmers_kernel(
