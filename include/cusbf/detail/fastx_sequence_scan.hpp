@@ -69,7 +69,9 @@ struct fastx_sequence_span {
 namespace {
 
 inline bool scan_step_back(
-    std::vector<fastx_sequence_extent> const& extents, size_t& extent, const char*& position
+    std::vector<fastx_sequence_extent> const& extents,
+    size_t& extent,
+    const char*& position
 ) {
     if (position > extents[extent].begin) {
         --position;
@@ -84,7 +86,9 @@ inline bool scan_step_back(
 }
 
 inline bool scan_step_forward(
-    std::vector<fastx_sequence_extent> const& extents, size_t& extent, const char*& position
+    std::vector<fastx_sequence_extent> const& extents,
+    size_t& extent,
+    const char*& position
 ) {
     if (position + 1 < extents[extent].end) {
         ++position;
@@ -111,7 +115,9 @@ inline bool scan_step_forward(
  * the prefix and the segments; consumers skip it with @ref fastx_is_sequence_whitespace.
  */
 [[nodiscard]] inline std::vector<fastx_sequence_span> fastx_split_sequence_spans(
-    std::vector<fastx_sequence_extent> const& extents, uint32_t seed_bases, uint32_t count
+    std::vector<fastx_sequence_extent> const& extents,
+    uint32_t seed_bases,
+    uint32_t count
 ) {
     std::vector<fastx_sequence_span> spans;
     if (extents.empty() || count == 0U) {

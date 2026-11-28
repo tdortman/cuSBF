@@ -142,6 +142,23 @@ class FastxPipelineState {
         }
     }
 
+    void ensure_bitpacked_result_capacity(uint64_t words) {
+        if (words > d_bitpacked_result_buffer_.size()) {
+            d_bitpacked_result_buffer_.resize(words);
+        }
+    }
+
+    [[nodiscard]] thrust::device_vector<uint32_t>& bitpacked_result_buffer_device() noexcept {
+        return d_bitpacked_result_buffer_;
+    }
+
+    [[nodiscard]] uint64_t* count_device_ptr() {
+        if (d_count_buffer_.empty()) {
+            d_count_buffer_.resize(1);
+        }
+        return thrust::raw_pointer_cast(d_count_buffer_.data());
+    }
+
     [[nodiscard]] Result<void>
     stage_sequence(std::span<const char> sequence, cuda::stream_ref stream) {
         ensure_sequence_capacity(sequence.size());
@@ -155,8 +172,25 @@ class FastxPipelineState {
         return {};
     }
 
+    /// @brief True when the current device can read pageable host memory directly (e.g. GH200 C2C).
+    [[nodiscard]] static bool device_supports_pageable_host_access() noexcept {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+            return false;
+        }
+        int pageable = 0;
+        if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev) !=
+            cudaSuccess) {
+            return false;
+        }
+        return pageable != 0;
+    }
+
     [[nodiscard]] Result<device_span<const char>>
     staged_sequence_view(std::span<const char> sequence, cuda::stream_ref stream) {
+        if (device_supports_pageable_host_access()) {
+            return device_span<const char>{sequence.data(), sequence.size()};
+        }
         CUSBF_TRY(stage_sequence(sequence, stream));
         return device_span<const char>{
             thrust::raw_pointer_cast(d_sequence_.data()), sequence.size()
@@ -178,6 +212,9 @@ class FastxPipelineState {
 
     [[nodiscard]] Result<device_span<const uint64_t>>
     staged_dense_packed_view(std::span<const uint64_t> words, cuda::stream_ref stream) {
+        if (device_supports_pageable_host_access()) {
+            return device_span<const uint64_t>{words.data(), words.size()};
+        }
         CUSBF_TRY(stage_dense_packed(words, stream));
         return device_span<const uint64_t>{
             thrust::raw_pointer_cast(d_dense_packed_words_.data()), words.size()
@@ -186,6 +223,9 @@ class FastxPipelineState {
 
     [[nodiscard]] Result<device_span<const char>>
     stage_sequence_ping(size_t ping, std::string_view sequence, cuda::stream_ref stream) {
+        if (device_supports_pageable_host_access()) {
+            return device_span<const char>{sequence.data(), sequence.size()};
+        }
         auto& buffer = d_sequence_pings_[ping & 1U];
         if (sequence.size() > buffer.size()) {
             buffer.resize(sequence.size());
@@ -223,6 +263,8 @@ class FastxPipelineState {
             thrust::device_vector<char>{}.swap(buffer);
         }
         thrust::device_vector<uint8_t>{}.swap(d_resultBuffer_);
+        thrust::device_vector<uint32_t>{}.swap(d_bitpacked_result_buffer_);
+        thrust::device_vector<uint64_t>{}.swap(d_count_buffer_);
         thrust::device_vector<QueryLayoutRecord>{}.swap(d_query_layout_records_);
         thrust::device_vector<uint64_t>{}.swap(d_record_positive_kmers_);
     }
@@ -250,6 +292,8 @@ class FastxPipelineState {
     thrust::device_vector<uint64_t> d_dense_packed_words_;
     std::array<thrust::device_vector<char>, 2> d_sequence_pings_;
     thrust::device_vector<uint8_t> d_resultBuffer_;
+    thrust::device_vector<uint32_t> d_bitpacked_result_buffer_;
+    thrust::device_vector<uint64_t> d_count_buffer_;
     thrust::device_vector<QueryLayoutRecord> d_query_layout_records_;
     thrust::device_vector<uint64_t> d_record_positive_kmers_;
     std::array<FastxPinnedSequenceBuffer, 2> normalized_sequence_pings_;

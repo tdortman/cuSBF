@@ -164,6 +164,26 @@ template <typename Config, fastx_dispatch_handler Handler>
 ) {
     const std::string path_string = path.string();
     const std::string_view path_view{path_string};
+
+#if CUSBF_HAS_LIBDEFLATE
+    if (isGzipFile(path)) {
+        const uint64_t compressed_bytes = fastx_file_bytes(path);
+        const uint64_t max_ram_bytes = fastx_memory_map_max_bytes();
+        if (compressed_bytes > 0 && compressed_bytes <= max_ram_bytes / 4) {
+            const auto buffer = FastxFileBuffer::load_gzip(path);
+            if (!buffer) {
+                return Err(buffer.error());
+            }
+            const fastx_dispatch_path gz_path =
+                fastx_fits_single_gpu_chunk<Config>(mode, fill_fraction, (*buffer)->data().size())
+                    ? fastx_dispatch_path::single_chunk_mmap
+                    : fastx_dispatch_path::chunked_mmap;
+            FastxBufferReader reader((*buffer)->data(), path_view);
+            return handler(reader, gz_path);
+        }
+    }
+#endif
+
     const fastx_dispatch_path dispatch_path =
         select_fastx_dispatch_path<Config>(path, mode, fill_fraction);
 
