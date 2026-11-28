@@ -3,147 +3,47 @@
 [![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://tdortman.github.io/cuSBF/)
 [![arXiv](https://img.shields.io/badge/arXiv-2606.24417-b31b1b.svg)](https://arxiv.org/abs/2606.24417)
 
-## Overview
+cuSBF is a header-only CUDA C++20 [Super Bloom filter](https://www.biorxiv.org/content/10.64898/2026.03.17.712354v1.article-info) for DNA, protein, and custom sequences. It accepts raw sequences and FASTA/FASTQ files (plain or gzip) directly and is the companion code for the paper "cuSBF: A Minimizer-Aware Bloom Filter for Genomic Sequence Data on Modern GPUs".
 
-cuSBF is a high-performance GPU implementation of the [Super Bloom filter](https://www.biorxiv.org/content/10.64898/2026.03.17.712354v1.article-info), optimized for high-throughput batch k-mer insertion and query on nucleotide (DNA) and protein sequences (or any other sequence type as long as a valid alphabet is provided).
-
-It exploits the streaming nature of sequence-derived k-mers by using **minimizers** to group consecutive k-mers sharing the same minimiser into super-k-mers, assigning all k-mers of a super-k-mer to the same 256-bit memory shard. This amortizes random memory accesses across consecutive k-mer queries, reducing memory-bandwidth pressure. The **findere** scheme further reduces false positives dramatically by inserting overlapping s-mers and requiring a full run of consecutive s-mer matches.
-
-This library is the companion code for the paper **"cuSBF: A Minimizer-Aware Bloom Filter for Genomic Sequence Data on Modern GPUs"**.
-
-## Features
-
-- CUDA-accelerated batch k-mer insert and query from sequences
-- Configurable k-mer length, minimiser width, s-mer width, and hash function count
-- Minimizer-based shard selection for cache-efficient streaming queries
-- Findere false-positive reduction via overlapping s-mer membership
-- Header-only library design
-- FASTA/FASTQ stream and file support
+Neighbouring k-mers in a genome share almost all of their bases. cuSBF groups overlapping k-mers into the same GPU memory sector using minimisers and tests overlapping sub-windows (findere), cutting both memory traffic and false positives far below standard or blocked GPU Bloom filters.
 
 ## Performance
 
-![image](./docs/throughput_comparison.png)
+Benchmarks below index the C. elegans reference (`WBcel235.fna`, 100.3M 31-mers) from raw DNA on the GPU and measure random FPR over 10^9 random 31-mers. [cuCollections GBBF](https://github.com/NVIDIA/cuCollections) starts from the same raw DNA input via a GPU k-mer packer before its bulk API.
 
-Benchmarks use `Config<31, 28, 16, 4>` on an NVIDIA RTX PRO 6000 Blackwell GPU. CPU Super Bloom runs on an Intel Xeon W9-3595X with 120 threads.
+### Same FPR (~0.7%): 4.3× less memory, L2-resident on both GPUs
 
-Compared against:
+![Iso-FPR comparison on RTX 5090 and GH200](./docs/cusbf_vs_cuco_iso_fpr.png)
 
-- [CPU Super Bloom](https://github.com/EtienneC-K/SuperBloom)
-- [GPU Blocked Bloom filter (GBBF)](https://github.com/NVIDIA/cuCollections)
-- [GPU Cuckoo-GPU](https://github.com/tdortman/Cuckoo-GPU)
-- [GPU Bulk Two-Choice Filter (TCF)](https://github.com/saltsystemslab/gpu-filters/tree/main/bulk-tcf)
-- [GPU Counting Quotient Filter (GQF)](https://github.com/saltsystemslab/gpu-filters/tree/main/gqf)
+cuSBF matches GBBF's 0.73% FPR at 128 MiB in 30 MiB (`s=23, H=1`, `SpillM=0`, 2.5 bits/k-mer, 0.66% FPR), or 28 MiB (`s=21, H=1`, 2.3 bits/k-mer, 0.69% FPR). That 30 MiB index fits inside L2 cache on both GPUs, reaching **165 / 213 / 269 GKmer/s** (insert / positive / negative query) on RTX 5090 (10.6× to 23.1× faster than GBBF) and **94 / 109 / 142 GKmer/s** on GH200 (4.1× to 5.6× faster). At ~0.02% FPR, cuSBF fits in 64 MiB vs 256 MiB for GBBF.
 
-### Smaller Filter (C. elegans, ~100M k-mers)
+### Same memory (128 MiB): up to 9,993× lower FPR
 
-| Comparison           | Insert      | Query       |
-| -------------------- | ----------- | ----------- |
-| cuSBF vs Super Bloom | 92× faster  | 234× faster |
-| cuSBF vs GBBF        | 9.1× faster | 7.7× faster |
-| cuSBF vs Cuckoo-GPU  | 80× faster  | 8.0× faster |
-| cuSBF vs TCF         | 12× faster  | 52× faster  |
-| cuSBF vs GQF         | 69× faster  | 13× faster  |
+![Iso-space comparison at 10.7 bpk on RTX 5090 and GH200](./docs/cusbf_vs_cuco_iso_space_10bpk.png)
 
-### Large Filter (CHM13, ~3.1B k-mers)
+At equal memory (10.7 bits/k-mer), cuSBF (`s=23, H=2`) cuts false positives from 0.73% down to 0.00037% (1,957× lower) at **79 / 153 / 193 GKmer/s** on RTX 5090 and **45 / 79 / 133 GKmer/s** on GH200. Tightening the per-shard spill cap to `120` bits (`cusbf::recommended_shard_cap_bits`) pushes FPR down to 0.000073% (**9,993× lower** than GBBF) at 73 / 139 / 178 GKmer/s on RTX 5090.
 
-| Comparison           | Insert       | Query       |
-| -------------------- | ------------ | ----------- |
-| cuSBF vs Super Bloom | 59× faster   | 165× faster |
-| cuSBF vs GBBF        | 8.2× faster  | 7.6× faster |
-| cuSBF vs Cuckoo-GPU  | 3427× faster | 7.8× faster |
-| cuSBF vs TCF         | 12× faster   | 67× faster  |
-| cuSBF vs GQF         | 42× faster   | 11× faster  |
+### False positive rate across GPU and CPU filters
 
-### False Positive Rate
+![FPR vs filter size across all GPU, CPU, and theoretical baselines](./docs/fpr_fastx_all_filters.png)
 
-| Bits/k-mer | cuSBF `s=28` | cuSBF `s=30` | cuSBF `s=31` | GBBF    |
-| ---------- | ------------ | ------------ | ------------ | ------- |
-| 21.4       | 0.848%       | 0.951%       | 1.593%       | 3.069%  |
-| 85.7       | 0.091%       | 0.107%       | 0.210%       | 0.126%  |
-| 342.6      | 0.0095%      | 0.0114%      | 0.0264%      | 0.0273% |
+Compared against [CPU Super Bloom](https://github.com/EtienneC-K/SuperBloom) (tuned to `s=23, H=1`), [GBBF](https://github.com/NVIDIA/cuCollections), [Cuckoo-GPU](https://github.com/tdortman/Cuckoo-GPU), [GQF](https://github.com/saltsystemslab/gpu-filters/tree/main/gqf), [TCF](https://github.com/saltsystemslab/gpu-filters/tree/main/bulk-tcf), optimal Standard Bloom, and the single-key `2^-bpk` lower bound. At 10.7 bits/k-mer (`H=2, cap=120`), cuSBF sits more than 500× below the single-key bound (`7.3 × 10^-7`), reaches `6 × 10^-9` at 21.4 bpk (`H=4`), and observes 0 false positives in 10^9 random queries at 42.8 bpk and above. On human CHM13 (3.1B 31-mers, 11.0 bpk), cuSBF reaches 0.00048% FPR vs 0.32% for GBBF.
 
-## Requirements
-
-- Linux (x86_64 or aarch64) with an NVIDIA GPU and driver
-- CUDA Toolkit >= 13.1
-- GCC or Clang host compiler (C++20)
-- Meson and Ninja
-- NVIDIA GPU with compute capability 8.0+ (Ampere, Lovelace, Hopper, Blackwell)
-
-### Platform support
-
-cuSBF is developed and tested on **Linux** only.
-
-- **WSL2** on Windows with is a reasonable dev environment (See [NVIDIA docs](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)).
-- **Native Windows and macOS** are not supported or tested. The build uses Linux-specific FASTX paths (for example `mmap`) and host tooling assumptions (GCC/Clang, GNU statement expressions in `CUSBF_TRY`/`CUSBF_UNWRAP`).
-
-## Building
-
-```bash
-meson setup build
-ninja -C build
-```
-
-When this repo is the root Meson project, **benchmarks**, **tests**, and **examples** build by default. As a subproject they are skipped unless you force them on.
-
-| Option                 | Type    | Default    | Description                                                 |
-| ---------------------- | ------- | ---------- | ----------------------------------------------------------- |
-| `benchmarks`           | feature | `auto`     | Google Benchmark binaries                                   |
-| `tests`                | feature | `auto`     | GoogleTest suite                                            |
-| `examples`             | feature | `auto`     | Example CLI                                                 |
-| `param_sweep`          | feature | `disabled` | Parameter-sweep binaries (large, see below)                 |
-| `param_sweep_alphabet` | combo   | `dna`      | `dna` or `protein` when `param_sweep` is enabled            |
-| `large_fastx_tests`    | feature | `disabled` | Large generated FASTX test (`CUSBF_LARGE_FASTX_*` env vars) |
-
-Each **feature** option accepts `auto`, `enabled`, or `disabled`:
-
-- `auto` — on for a standalone checkout, off when cuSBF is a subproject
-- `enabled` / `disabled` — override regardless of project layout
-
-> [!IMPORTANT]
-> Enabling `param_sweep` builds many binaries (208 for the DNA alphabet). Leave it disabled unless you need that sweep.
-
-```bash
-# Default standalone build
-meson setup build
-
-# Faster configure: library + examples only
-meson setup build -Dbenchmarks=disabled -Dtests=disabled
-
-# Subproject consumer forcing tests on
-meson setup build -Dtests=enabled
-
-# Parameter sweep
-meson setup build -Dparam_sweep=enabled
-meson setup build -Dparam_sweep=enabled -Dparam_sweep_alphabet=protein
-```
-
-## Usage
-
-Fallible APIs return `cusbf::Result<T>` (a thin wrapper over `cuda::std::expected<T, Error>`). Use `return Err(error)` (`cuda::std::unexpected<Error>`, deduces `Result<T>`) or `return Ok()` / `return {}` for `Result<void>`. For success with a value, `return value` is enough. Two helpers unwrap results:
-
-| Macro                | On failure                                                                                        | Use when                                                          |
-| -------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `CUSBF_TRY(expr)`    | Copies the error, then `return cuda::std::unexpected<Error>(...)` from the **enclosing** function | The caller returns `Result` (library glue, `examples/cusbf-main`) |
-| `CUSBF_UNWRAP(expr)` | `throw std::runtime_error(message())`                                                             | Tests, `main`, or other code that does not return `Result`        |
-
-Both work as statements or in initializers (`auto x = CUSBF_UNWRAP(...)`). For full control (typed errors, exit codes), use `if (!result)` instead.
-
-### Quick example (`CUSBF_UNWRAP`)
+## Quick start
 
 ```cpp
 #include <cusbf/filter.cuh>
 
-using Config = cusbf::Config<31, 28, 16, 4>;
+using Config = cusbf::Config<31, 23, 18>;  // k=31, s=23, m=18 (default H=2)
 
 int main() {
-    cusbf::filter<Config> filter(1 << 24);
+    cusbf::filter<Config> filter(1ULL << 24);
 
     CUSBF_UNWRAP(filter.insert_sequence("ACGTACGTACGTACGTACGTACGTACGTACGT"));
     const auto hits = CUSBF_UNWRAP(filter.contains_sequence("ACGTACGTACGTACGTACGTACGTACGTACGT"));
 
-    CUSBF_UNWRAP(filter.insert_fastx_file("reference.fasta"));
-    const auto summary = CUSBF_UNWRAP(filter.query_fastx_file("queries.fastq"));
+    CUSBF_UNWRAP(filter.insert_fastx_file("reference.fasta.gz"));
+    const auto summary = CUSBF_UNWRAP(filter.query_fastx_file("queries.fastq.gz"));
 
     (void)hits;
     (void)summary;
@@ -151,61 +51,40 @@ int main() {
 }
 ```
 
-### Propagating errors (`CUSBF_TRY`)
+Fallible methods return `cusbf::Result<T>` (`cuda::std::expected<T, Error>`). Use `CUSBF_UNWRAP` in `main` or tests to throw on error, `CUSBF_TRY` to propagate errors inside functions returning `Result`, or inspect `if (!result)` directly.
 
-When the caller already returns `Result`, use `CUSBF_TRY` so failures propagate without exceptions:
+### Choosing parameters
 
-```cpp
-[[nodiscard]] cusbf::Result<void> run(cusbf::filter<Config>& filter) {
-    CUSBF_TRY(filter.insert_fastx_file("reference.fasta"));
-    const auto summary = CUSBF_TRY(filter.query_fastx_file("queries.fastq"));
-    (void)summary;
-    return cusbf::Ok();
-}
-```
-
-Async device APIs, record batches, and streaming FASTX callbacks follow the same pattern. `filter.load_factor()` and `filter.filter_bits()` are synchronous and do not return `Result`.
-
-### Inspecting errors
+`cusbf::Config<K, S, M, HashCount, CudaBlockSize, Alphabet, SpillM, Canonical>` sets the filter geometry at compile time. Filter capacity can be any multiple of 256 bits (non-power-of-two sizes are supported via fast-range indexing), and `k` supports up to 64 DNA bases or 25 protein residues (128-bit packed k-mers). For DNA 31-mers (`m=18`), `HashCount` defaults to `2` (`6` to `14` bpk). Let `cusbf::recommended_hash_count` and `cusbf::recommended_shard_cap_bits` tune `H` and the per-shard spill threshold for a target bits/k-mer budget:
 
 ```cpp
-if (const auto result = filter.query_fastx_file("queries.fastq"); !result) {
-    const cusbf::Error& err = result.error();
-    std::cerr << err.message() << '\n';
-    if (const cusbf::FastxParseError* parse = err.as_fastx_parse()) {
-        // parse->location.file / .line / .column
-    }
-    return 1;
-}
+constexpr uint64_t H = cusbf::recommended_hash_count(31, 23, 18, 10.7);       // 2
+constexpr uint32_t cap = cusbf::recommended_shard_cap_bits(H, 10.7);          // 120
+using TunedConfig = cusbf::Config<31, 23, 18, H>;
+cusbf::filter<TunedConfig> filter(96ULL << 23, cap);  // 96 MiB non-power-of-two filter
 ```
 
-`CUSBF_CUDA_TRY` wraps CUDA runtime calls into `Result<void>`; `CUSBF_CUDA_CALL` / `CUSBF_CUDA_ABORT` are for throw/abort paths only.
-
-### Configuration Options
-
-The `Config` template accepts the following parameters:
-
-| Parameter       | Description                                            | Default       |
-| --------------- | ------------------------------------------------------ | ------------- |
-| `K`             | k-mer length (max depends on alphabet)                 | -             |
-| `S`             | s-mer width for findere Bloom hash seed (1-K)          | -             |
-| `M`             | Minimiser width for shard selection (1-K)              | -             |
-| `HashCount`     | Number of independent Bloom hash functions (4,8,12,16) | 4             |
-| `CudaBlockSize` | CUDA threads per block                                 | 256           |
-| `Alphabet`      | Symbol encoding (DNA or protein)                       | `DnaAlphabet` |
-
-### Protein Alphabet Support
+For strand-invariant DNA indexing (where a k-mer and its reverse complement map to the same bits), use `cusbf::CanonicalConfig`:
 
 ```cpp
-#include <cusbf/filter.cuh>
-
-using ProteinConfig = cusbf::Config<12, 10, 6, 4, 256, cusbf::ProteinAlphabet>;
-
-[[nodiscard]] cusbf::Result<void> run_protein() {
-    cusbf::filter<ProteinConfig> filter(1 << 24);
-    CUSBF_TRY(filter.insert_sequence("ACDEFGHIKLMNPQRSTVWY"));
-    const auto hits = CUSBF_TRY(filter.contains_sequence("ACDEFGHIKLMNPQRSTVWY"));
-    (void)hits;
-    return cusbf::Ok();
-}
+using CanonConfig = cusbf::CanonicalConfig<31, 23, 18>;
 ```
+
+Protein and custom alphabets work the same way by passing `cusbf::ProteinAlphabet` (or your own alphabet type) as `Alphabet`:
+
+```cpp
+using ProteinConfig = cusbf::Config<20, 12, 8, 2, 256, cusbf::ProteinAlphabet>;
+```
+
+See the [API documentation](https://tdortman.github.io/cuSBF/) and the [paper](https://arxiv.org/abs/2606.24417) for async device APIs, record batches, custom alphabets, and architecture details.
+
+## Building
+
+Requires Linux (`x86_64` or `aarch64`, WSL2 supported), an NVIDIA GPU (compute capability 8.0+), CUDA Toolkit >= 13.1, a C++20 host compiler (GCC or Clang), Meson, and Ninja. Meson fetches the pinned CCCL 3.7.0 and `libdeflate` dependencies automatically.
+
+```bash
+meson setup build
+ninja -C build
+```
+
+Standalone builds include tests, benchmarks, and the example CLI by default; subproject builds disable them. Pass `-Dbenchmarks=disabled`, `-Dtests=disabled`, or `-Dexamples=disabled` to skip targets, or `-Dparam_sweep=enabled` for the full parameter sweep (208 binaries).
