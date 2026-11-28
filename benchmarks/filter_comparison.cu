@@ -38,7 +38,7 @@ using CuckooGpuConfig =
     cuckoogpu::Config<uint64_t, 16, 500, 128, 16, cuckoogpu::XorAltBucketPolicy>;
 using CuckooGpuFilter = cuckoogpu::Filter<CuckooGpuConfig>;
 
-using CuSbfThroughputConfig = cusbf::Config<31, 28, 16, 4, 256>;
+using CuSbfThroughputConfig = cusbf::Config<31, 25, 18, 4, 256>;
 using SuperBloomCpuThroughputConfig = cusbf::Config<31, 28, 16, 4>;
 using SuperBloomFixture =
     benchmark_common::SuperBloomCpuFastxFixture<SuperBloomCpuThroughputConfig>;

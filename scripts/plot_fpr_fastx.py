@@ -39,6 +39,8 @@ CUSBF_S_MARKERS: dict[int, str] = {
     30: "o",
     31: "x",
     27: "^",
+    25: "D",
+    23: "v",
 }
 DEFAULT_CUSBF_S_MARKER = "o"
 
@@ -64,12 +66,14 @@ def extract_filter_series(name: str, row: pd.Series) -> Optional[tuple[str, str,
     cusbf_match = CUSBF_FPR_FASTX_PATTERN.match(fixture_name)
     if cusbf_match is not None:
         s = int(cusbf_match.group("s"))
-        key = f"cusbf_s{s}"
-        return (
-            key,
-            "cusbf",
-            f"{pu.get_filter_display_name('cusbf')} (s={s})",
+        h = int(cusbf_match.group("h"))
+        key = f"cusbf_s{s}" if h == 4 else f"cusbf_s{s}_h{h}"
+        label = (
+            f"{pu.get_filter_display_name('cusbf')} (s={s}, H={h})"
+            if h != 4
+            else f"{pu.get_filter_display_name('cusbf')} (s={s})"
         )
+        return (key, "cusbf", label)
 
     sb_match = SUPERBLOOM_CPU_FPR_FASTX_PATTERN.match(fixture_name)
     if sb_match is not None:
@@ -96,7 +100,7 @@ def extract_filter_series(name: str, row: pd.Series) -> Optional[tuple[str, str,
 
 
 def parse_s_from_series_key(filter_type: str) -> Optional[int]:
-    match = re.search(r"_s(\d+)$", filter_type)
+    match = re.search(r"_s(\d+)(?:_h\d+)?$", filter_type)
     return int(match.group(1)) if match else None
 
 

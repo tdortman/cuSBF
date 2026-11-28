@@ -288,18 +288,21 @@ class CuSbfFprFastxFixture : public bm::Fixture {
     benchmark_common::GPUTimer timer;
 };
 
-#define CUSBF_FPR_FASTX_CONFIG_SYMBOL(S) CuSBF_K31_S##S##_M21_H4_FprFastxConfig
-#define CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S) CuSBF_K31_S##S##_M21_H4_FprFastxFixture
+#define CUSBF_FPR_FASTX_CONFIG_SYMBOL(S, H) CuSBF_K31_S##S##_M18_H##H##_FprFastxConfig
+#define CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S, H) CuSBF_K31_S##S##_M18_H##H##_FprFastxFixture
 
-#define DEFINE_CUSBF_FPR_FASTX_CONFIG_AND_FIXTURE(S)                           \
-    using CUSBF_FPR_FASTX_CONFIG_SYMBOL(S) = cusbf::Config<31, S, 21, 4, 256>; \
-    using CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S) =                                  \
-        CuSbfFprFastxFixture<CUSBF_FPR_FASTX_CONFIG_SYMBOL(S)>;
+#define DEFINE_CUSBF_FPR_FASTX_CONFIG_AND_FIXTURE(S, H)                           \
+    using CUSBF_FPR_FASTX_CONFIG_SYMBOL(S, H) = cusbf::Config<31, S, 18, H, 256>; \
+    using CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S, H) =                                  \
+        CuSbfFprFastxFixture<CUSBF_FPR_FASTX_CONFIG_SYMBOL(S, H)>;
 
 #define FOR_EACH_CUSBF_FPR_FASTX_CONFIG(X) \
-    X(28)                                  \
-    X(30)                                  \
-    X(31)
+    X(25, 4)                               \
+    X(27, 4)                               \
+    X(31, 4)                               \
+    X(25, 2)                               \
+    X(23, 2)                               \
+    X(23, 1)
 
 #define FOR_EACH_SUPERBLOOM_CPU_FPR_FASTX_CONFIG(X) \
     X(27)                                           \
@@ -768,10 +771,10 @@ void runSuperBloomCpuFprFastxBenchmark(Fixture& fixture, bm::State& state) {
     state.counters["s"] = benchmark::Counter(static_cast<double>(Fixture::kBlockWindowS));
 }
 
-#define DEFINE_CUSBF_FPR_FASTX_BENCHMARK(S)                    \
-    BENCHMARK_DEFINE_F(CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S), FPR) \
-    (bm::State & state) {                                      \
-        runCuSbfFprFastxBenchmark(*this, state);               \
+#define DEFINE_CUSBF_FPR_FASTX_BENCHMARK(S, H)                    \
+    BENCHMARK_DEFINE_F(CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S, H), FPR) \
+    (bm::State & state) {                                         \
+        runCuSbfFprFastxBenchmark(*this, state);                  \
     }
 
 FOR_EACH_CUSBF_FPR_FASTX_CONFIG(DEFINE_CUSBF_FPR_FASTX_BENCHMARK)
@@ -804,8 +807,8 @@ BENCHMARK_DEFINE_F(TcfFprFastxFixture, FPR)(bm::State& state) {
     runTcfFprFastxBenchmark(*this, state);
 }
 
-#define REGISTER_CUSBF_FPR_FASTX_BENCHMARK(S) \
-    REGISTER_BENCHMARK_FPR_FASTX(CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S), FPR);
+#define REGISTER_CUSBF_FPR_FASTX_BENCHMARK(S, H) \
+    REGISTER_BENCHMARK_FPR_FASTX(CUSBF_FPR_FASTX_FIXTURE_SYMBOL(S, H), FPR);
 
 FOR_EACH_CUSBF_FPR_FASTX_CONFIG(REGISTER_CUSBF_FPR_FASTX_BENCHMARK)
 

@@ -23,7 +23,8 @@
 namespace bm = benchmark;
 namespace detail = cusbf::detail;
 
-using AblationConfig = cusbf::Config<31, 28, 16, 4, 256>;
+// The ablation kernels insert into and query one shard per k-mer, so spilling is off.
+using AblationConfig = cusbf::Config<31, 28, 16, 4, 256, cusbf::DnaAlphabet, 0>;
 using AblationBlock = cusbf::filter_block<AblationConfig>;
 
 namespace {
@@ -73,7 +74,8 @@ __device__ __forceinline__ void hash_to_masks(
     uint64_t& mask3
 ) {
     if constexpr (Policy::sectorized) {
-        cusbf::filter_block<Config>::sectorizedHashToMasks(base_hash, mask0, mask1, mask2, mask3);
+        using block = cusbf::filter_block<Config>;
+        block::sectorizedKeyToMasks(block::smerKey(base_hash), mask0, mask1, mask2, mask3);
     } else {
         detail::forEachHashIndex<Config>(
             [&]<uint64_t HashIndex>(std::integral_constant<uint64_t, HashIndex>) {
@@ -182,8 +184,10 @@ __device__ __forceinline__ void insert_one_thread(
         }
     }
 
-    const uint32_t shard_idx =
-        static_cast<uint32_t>(active ? (minimizer_hash & (num_shards - 1)) : ~threadIdx.x);
+    const uint32_t shard_idx = static_cast<uint32_t>(
+        active ? cusbf::filter_ref<AblationConfig>::shard_index(minimizer_hash, num_shards)
+               : ~threadIdx.x
+    );
 
     if constexpr (Policy::segmented_reduction) {
         constexpr uint32_t warp_size = 32;
@@ -325,9 +329,9 @@ __device__ __forceinline__ void query_thread(
             continue;
         }
 
-        const auto shard_idx = static_cast<uint32_t>(
-            detail::packed_kmer_minimizer_hash<AblationConfig>(packed_kmer) & (num_shards - 1)
-        );
+        const auto shard_idx = static_cast<uint32_t>(cusbf::filter_ref<AblationConfig>::shard_index(
+            detail::packed_kmer_minimizer_hash<AblationConfig>(packed_kmer), num_shards
+        ));
         uint64_t words[4];
         if constexpr (Policy::warp_shard_sharing) {
             const uint32_t active_lanes = __activemask();
