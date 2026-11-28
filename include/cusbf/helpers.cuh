@@ -63,6 +63,19 @@ __device__ __forceinline__ void load256BitGlobalNC(
                  : "l"(ptr));
 }
 
+/// @brief Coherently loads four @c uint64_t words via @c ld.global.v4.u64 (sm_100+ only).
+__device__ __forceinline__ void load256BitGlobal(
+    const uint64_t* ptr,
+    uint64_t& out0,
+    uint64_t& out1,
+    uint64_t& out2,
+    uint64_t& out3
+) {
+    asm volatile("ld.global.v4.u64 {%0, %1, %2, %3}, [%4];"
+                 : "=l"(out0), "=l"(out1), "=l"(out2), "=l"(out3)
+                 : "l"(ptr));
+}
+
 #endif
 
 /**
@@ -73,6 +86,12 @@ __device__ __forceinline__ void load256BitGlobalNC(
 __device__ __forceinline__ void
 load128BitGlobalNC(const uint64_t* ptr, uint64_t& out0, uint64_t& out1) {
     asm volatile("ld.global.nc.v2.u64 {%0, %1}, [%2];" : "=l"(out0), "=l"(out1) : "l"(ptr));
+}
+
+/// @brief Coherently loads two @c uint64_t words via @c ld.global.v2.u64.
+__device__ __forceinline__ void
+load128BitGlobal(const uint64_t* ptr, uint64_t& out0, uint64_t& out1) {
+    asm volatile("ld.global.v2.u64 {%0, %1}, [%2];" : "=l"(out0), "=l"(out1) : "l"(ptr));
 }
 
 /**

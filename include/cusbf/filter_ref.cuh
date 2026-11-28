@@ -9,8 +9,44 @@
 #include <cusbf/detail/filter_impl.cuh>
 #include <cusbf/detail/sequence_kmer.cuh>
 #include <cusbf/device_span.cuh>
+#include <cusbf/hashutil.cuh>
 
 namespace cusbf {
+
+namespace detail {
+
+/// @brief Lemire's fast-range map: projects a 64-bit hash uniformly onto [0, range).
+/// Uses a single 32-bit multiply-high for shard counts <= 2^32 - 1 (filters up to 128 GiB).
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+fast_range(uint64_t hash, uint64_t range) noexcept {
+    if (range <= 0xFFFFFFFFULL) {
+#ifdef __CUDA_ARCH__
+        return static_cast<uint64_t>(
+            __umulhi(static_cast<uint32_t>(hash >> 32), static_cast<uint32_t>(range))
+        );
+#else
+        return ((hash >> 32) * range) >> 32;
+#endif
+    }
+#ifdef __CUDA_ARCH__
+    return __umul64hi(hash, range);
+#else
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(hash) * range) >> 64);
+#endif
+}
+
+/// @brief Collapses a 64-bit or 128-bit packed k-mer to a 64-bit hash digest.
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+packed_kmer_digest64(uint64_t packed_kmer) noexcept {
+    return hash64(packed_kmer);
+}
+
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+packed_kmer_digest64(PackedKmer128 packed_kmer) noexcept {
+    return hash64(packed_kmer.lo ^ hash64(packed_kmer.hi));
+}
+
+}  // namespace detail
 
 /**
  * @brief Non-owning device reference to sectorized filter storage.
@@ -27,8 +63,6 @@ class filter_ref {
 
     /**
      * @brief Constructs a reference over @p blocks spanning @p num_blocks shards.
-     *
-     * @p num_blocks must be a power of two, shard selection uses low bits of the minimizer hash.
      */
     __host__ __device__ constexpr filter_ref(block_type* blocks, uint64_t num_blocks) noexcept
         : blocks_(blocks), num_blocks_(num_blocks) {}
@@ -38,25 +72,108 @@ class filter_ref {
         return blocks_;
     }
 
-    /// @brief Number of power-of-two shards in this filter.
+    /// @brief Number of 256-bit shards in this filter.
     [[nodiscard]] __host__ __device__ uint64_t num_blocks() const noexcept {
         return num_blocks_;
     }
 
     /**
-     * @brief Maps a minimizer hash to a shard index via low bits.
+     * @brief Maps a minimizer hash to a shard index in @c [0, num_blocks).
+     *
+     * Uses Lemire's fast-range mapping (@c __umul64hi) so arbitrary non-power-of-two
+     * filter capacities are supported without modulo division.
      *
      * @param minimizer_hash Minimizer hash for the k-mer window.
-     * @param num_blocks     Power-of-two shard count.
+     * @param num_blocks     Number of shards (>= 1).
      */
     [[nodiscard]] __host__ __device__ static uint64_t
     shard_index(uint64_t minimizer_hash, uint64_t num_blocks) noexcept {
-        return minimizer_hash & (num_blocks - 1);
+        return detail::fast_range(detail::hash64(minimizer_hash), num_blocks);
+    }
+
+    /**
+     * @brief Directly hashes a packed m-mer to an unmasked shard hash in one 64-bit multiply.
+     *
+     * Bit-identical to @c detail::hash64(minimizer_hash64(packed_mmer)) because 64-bit
+     * multiplication modulo 2^64 is associative: @c (x * K) * K == x * (K * K).
+     */
+    [[nodiscard]] __host__ __device__ static uint64_t
+    packed_mmer_shard_hash(uint64_t packed_mmer) noexcept {
+        if constexpr (Config::canonical) {
+            packed_mmer = detail::canonical_dna<Config::m>(packed_mmer);
+        }
+        constexpr uint64_t kMul = 0x9E3779B97F4A7C15ULL;
+        constexpr uint64_t kMulSq = kMul * kMul;
+        const uint64_t h = packed_mmer * kMulSq;
+        return h ^ (h >> 33);
+    }
+
+    /**
+     * @brief Directly maps a packed m-mer to its shard index in @c [0, num_blocks).
+     */
+    [[nodiscard]] __host__ __device__ static uint64_t
+    packed_mmer_shard_index(uint64_t packed_mmer, uint64_t num_blocks) noexcept {
+        return detail::fast_range(packed_mmer_shard_hash(packed_mmer), num_blocks);
     }
 
     /// @brief Shard index for @p minimizer_hash within this filter.
     [[nodiscard]] __device__ uint64_t shard_index(uint64_t minimizer_hash) const noexcept {
         return shard_index(minimizer_hash, num_blocks_);
+    }
+
+    /**
+     * @brief Shard a k-mer spills to at @p level of its spill chain.
+     *
+     * Level 1 is the window of width @ref Config::spillM that the k-mer's smallest anchor
+     * selects, which splits the k-mers behind one m-mer but keeps neighbours together.
+     * The last level is the k-mer itself.
+     *
+     * @param packed_kmer   K-mer packed with @ref Config::symbolBits per symbol.
+     * @param anchor_offset The k-mer's @ref detail::packed_kmer_anchor_offset.
+     * @param level         1 to @ref Config::spillLevels.
+     * @param num_blocks    Number of shards (>= 1).
+     */
+    [[nodiscard]] __device__ static uint64_t spill_shard_index(
+        detail::packed_kmer_t<Config> packed_kmer,
+        uint32_t anchor_offset,
+        uint32_t level,
+        uint64_t num_blocks
+    ) noexcept {
+        if constexpr (Config::canonical) {
+            const auto rc = detail::reverse_complement_dna<Config::k>(packed_kmer);
+            const bool is_fwd = packed_kmer < rc;
+            const auto canon_k = is_fwd ? packed_kmer : rc;
+            const uint32_t canon_ao =
+                is_fwd ? anchor_offset : (static_cast<uint32_t>(Config::anchorSpan) - 1u - anchor_offset);
+            if constexpr (Config::spillLevels == 2) {
+                if (level == 1) {
+                    const uint32_t off =
+                        detail::sampled_window_offset<Config, Config::spillM>(canon_ao);
+                    const uint64_t win = detail::canonical_dna<Config::spillM>(
+                        detail::extractPackedSubwindow<Config, Config::spillM, Config::k>(canon_k, off)
+                    );
+                    const uint64_t key = detail::minimizer_hash64(win);
+                    return detail::fast_range(detail::hash64(key ^ 0xD6E8FEB86659FD93ULL), num_blocks);
+                }
+            }
+            return detail::fast_range(
+                detail::hash64(detail::packed_kmer_digest64(canon_k) ^ 0xA0761D6478BD642FULL),
+                num_blocks
+            );
+        } else {
+            if constexpr (Config::spillLevels == 2) {
+                if (level == 1) {
+                    const uint64_t key = detail::sampled_window_hash<Config, Config::spillM>(
+                        packed_kmer, anchor_offset
+                    );
+                    return detail::fast_range(detail::hash64(key ^ 0xD6E8FEB86659FD93ULL), num_blocks);
+                }
+            }
+            return detail::fast_range(
+                detail::hash64(detail::packed_kmer_digest64(packed_kmer) ^ 0xA0761D6478BD642FULL),
+                num_blocks
+            );
+        }
     }
 
     /**
@@ -67,8 +184,10 @@ class filter_ref {
      * @param packed_kmer  K-mer packed with @ref Config::symbolBits per symbol.
      * @param shard_words  Four 64-bit words of the target shard (unaligned load path).
      */
-    [[nodiscard]] __device__ static bool
-    sectorized_contains_packed_kmer(uint64_t packed_kmer, const uint64_t* shard_words) {
+    [[nodiscard]] __device__ static bool sectorized_contains_packed_kmer(
+        detail::packed_kmer_t<Config> packed_kmer,
+        const uint64_t* shard_words
+    ) {
         bool present = true;
         _Pragma("unroll")
         for (uint64_t smer_offset = 0; smer_offset < Config::findereSpan; ++smer_offset) {
@@ -76,29 +195,40 @@ class filter_ref {
                 break;
             }
             present = smer_bits_set(
-                detail::packed_kmer_smer_hash<Config>(packed_kmer, smer_offset), shard_words
+                detail::packed_kmer_smer_key<Config>(packed_kmer, smer_offset), shard_words
             );
         }
         return present;
     }
 
     /**
-     * @brief Tests sectorized membership from precomputed findere s-mer hashes.
+     * @brief Tests sectorized membership from precomputed findere s-mer keys.
      *
-     * @param smer_hashes  The @ref Config::findereSpan s-mer hashes of one k-mer, in order.
+     * @param smer_keys    The @ref Config::findereSpan s-mer keys of one k-mer, in order.
      * @param shard_words  Four 64-bit words of the target shard.
      */
-    [[nodiscard]] __device__ static bool
-    sectorized_contains_smer_hashes(const uint64_t* smer_hashes, const uint64_t* shard_words) {
+    template <typename Keys>
+    [[nodiscard]] __device__ static bool sectorized_contains_smer_keys(
+        const Keys& smer_keys,
+        uint32_t base_offset,
+        const uint64_t* shard_words
+    ) {
         bool present = true;
         _Pragma("unroll")
-        for (uint64_t smer_offset = 0; smer_offset < Config::findereSpan; ++smer_offset) {
+        for (uint32_t smer_offset = 0; smer_offset < Config::findereSpan; ++smer_offset) {
             if (!present) {
                 break;
             }
-            present = smer_bits_set(smer_hashes[smer_offset], shard_words);
+            present = smer_bits_set(smer_keys[base_offset + smer_offset], shard_words);
         }
         return present;
+    }
+
+    [[nodiscard]] __device__ static bool sectorized_contains_smer_keys(
+        const typename block_type::smer_key* smer_keys,
+        const uint64_t* shard_words
+    ) {
+        return sectorized_contains_smer_keys(smer_keys, 0u, shard_words);
     }
 
     /**
@@ -122,22 +252,42 @@ class filter_ref {
         }
     }
 
-   private:
-    /// @brief True when every Bloom bit of @p smer_hash is set in @p shard_words.
+    /// @brief True when every Bloom bit of @p smer_key is set in @p shard_words.
     [[nodiscard]] __device__ static bool
-    smer_bits_set(uint64_t smer_hash, const uint64_t* shard_words) {
-        bool present = true;
-        detail::forEachHashIndex<Config>(
-            [&]<uint64_t HashIndex>(std::integral_constant<uint64_t, HashIndex>) {
+    smer_bits_set(typename block_type::smer_key smer_key, const uint64_t* shard_words) {
+        if constexpr (Config::hashCount == 1) {
+            const uint32_t addr = block_type::template sectorizedBitAddress<0>(smer_key);
+            const uint64_t w01 = (addr & 64u) ? shard_words[1] : shard_words[0];
+            const uint64_t w23 = (addr & 64u) ? shard_words[3] : shard_words[2];
+            const uint64_t word = (addr & 128u) ? w23 : w01;
+            return (static_cast<uint32_t>(word >> (addr & 63u)) & 1u) != 0;
+        } else if constexpr (Config::hashCount == 2) {
+            const uint32_t a0 = block_type::template sectorizedBitAddress<0>(smer_key);
+            const uint32_t a1 = block_type::template sectorizedBitAddress<1>(smer_key);
+            const uint64_t w01 = (a0 & 64u) ? shard_words[1] : shard_words[0];
+            const uint64_t w23 = (a1 & 64u) ? shard_words[3] : shard_words[2];
+            uint32_t hits =
+                static_cast<uint32_t>(w01 >> (a0 & 63u)) & static_cast<uint32_t>(w23 >> (a1 & 63u));
+            asm("" : "+r"(hits));
+            return (hits & 1u) != 0;
+        } else {
+            // Bit 0 of each shifted word is the tested bit.
+            uint32_t hits = ~uint32_t{0};
+            detail::forEachHashIndex<Config>([&]<uint64_t HashIndex>(
+                                                 std::integral_constant<uint64_t, HashIndex>
+                                             ) {
                 constexpr uint64_t s = HashIndex % Config::blockWordCount;
-                const uint64_t bit_pos =
-                    block_type::template sectorizedBitAddress<HashIndex>(smer_hash);
-                present &= ((shard_words[s] >> bit_pos) & 1) != 0;
-            }
-        );
-        return present;
+                hits &= static_cast<uint32_t>(
+                    shard_words[s] >> block_type::template sectorizedBitAddress<HashIndex>(smer_key)
+                );
+            });
+            // Otherwise the compiler splits the test into one 64-bit compare per address.
+            asm("" : "+r"(hits));
+            return (hits & 1u) != 0;
+        }
     }
 
+   private:
     block_type* blocks_{};
     uint64_t num_blocks_{};
 };

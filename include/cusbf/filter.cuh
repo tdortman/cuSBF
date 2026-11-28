@@ -11,6 +11,7 @@
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
 #include <thrust/fill.h>
+#include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform_reduce.h>
 #include <cusbf/detail/record_math.cuh>
 
@@ -53,6 +54,75 @@
 
 namespace cusbf {
 
+namespace detail {
+
+/// @brief Uninitialized RAII device buffer for filter shards (avoids thrust::fill double-zeroing).
+template <typename Block>
+class DeviceShardBuffer {
+   public:
+    DeviceShardBuffer() = default;
+
+    explicit DeviceShardBuffer(uint64_t count) : size_(count) {
+        if (count == 0) {
+            return;
+        }
+        void* ptr = nullptr;
+        const cudaError_t err = cudaMalloc(&ptr, count * sizeof(Block));
+        if (err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("cudaMalloc failed for filter shards: ") + cudaGetErrorString(err)
+            );
+        }
+        data_ = static_cast<Block*>(ptr);
+    }
+
+    DeviceShardBuffer(const DeviceShardBuffer&) = delete;
+    DeviceShardBuffer& operator=(const DeviceShardBuffer&) = delete;
+
+    DeviceShardBuffer(DeviceShardBuffer&& other) noexcept
+        : data_(other.data_), size_(other.size_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+    }
+
+    DeviceShardBuffer& operator=(DeviceShardBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            data_ = other.data_;
+            size_ = other.size_;
+            other.data_ = nullptr;
+            other.size_ = 0;
+        }
+        return *this;
+    }
+
+    ~DeviceShardBuffer() {
+        reset();
+    }
+
+    [[nodiscard]] Block* data() const noexcept {
+        return data_;
+    }
+
+    [[nodiscard]] uint64_t size() const noexcept {
+        return size_;
+    }
+
+   private:
+    void reset() noexcept {
+        if (data_ != nullptr) {
+            cudaFree(data_);
+            data_ = nullptr;
+            size_ = 0;
+        }
+    }
+
+    Block* data_{nullptr};
+    uint64_t size_{0};
+};
+
+}  // namespace detail
+
 /**
  * @brief GPU-resident Super Bloom filter for batch k-mer insert and query.
  *
@@ -62,11 +132,6 @@ namespace cusbf {
  *
  * FASTX and record-batch paths inject alphabet separator bytes between
  * records so cross-record k-mers are never formed.
- *
- * Inserts of at least four k-mers per shard into a filter of eight or more times
- * the device L2 size are grouped by filter region first. The first such insert
- * allocates 40 B of scratch per shard (1.25 times the filter size) when half of
- * the free device memory covers it, and keeps it for later inserts.
  *
  * @tparam Config Compile-time filter configuration (@ref cusbf::Config).
  */
@@ -105,27 +170,26 @@ class filter {
     /**
      * @brief Constructs a Filter with at least @p requestedFilterBits bits of storage.
      *
-     * The actual allocated capacity is rounded up to the next power-of-two number of
-     * shards.
+     * Capacity is rounded up to whole 256-bit shards (32 bytes); non-power-of-two shard
+     * counts are supported via fast-range indexing (@c __umul64hi).
      *
      * @param requestedFilterBits Desired filter capacity in bits.
+     * @param shardCapBits        Optional per-shard fill threshold at which k-mers spill
+     *                            (defaults to @ref Config::shardCapBits).
      */
-    explicit filter(uint64_t requestedFilterBits)
+    explicit filter(
+        uint64_t requestedFilterBits,
+        uint32_t shardCapBits = static_cast<uint32_t>(Config::shardCapBits)
+    )
         : num_shards_(
-              cuda::std::bit_ceil(
-                  std::max<uint64_t>(
-                      1,
-                      cuda::ceil_div(requestedFilterBits, Config::filterBlockBits)
-                  )
+              std::max<uint64_t>(
+                  1,
+                  cuda::ceil_div(requestedFilterBits, Config::filterBlockBits)
               )
           ),
           filter_bits_(num_shards_ * Config::filterBlockBits),
           d_shards_(num_shards_) {
-        int device = 0;
-        int l2_cache_bytes = 0;
-        CUSBF_CUDA_CALL(cudaGetDevice(&device));
-        CUSBF_CUDA_CALL(cudaDeviceGetAttribute(&l2_cache_bytes, cudaDevAttrL2CacheSize, device));
-        l2_cache_bytes_ = static_cast<uint64_t>(l2_cache_bytes);
+        set_shard_cap_bits(shardCapBits);
         CUSBF_UNWRAP(clear());
     }
 
@@ -146,7 +210,7 @@ class filter {
      */
     [[nodiscard]] filter_ref<Config> ref() const noexcept {
         return filter_ref<Config>{
-            thrust::raw_pointer_cast(d_shards_.data()),
+            d_shards_.data(),
             num_shards_,
         };
     }
@@ -543,6 +607,124 @@ class filter {
     }
 
     /**
+     * @brief Async query writing 1 bit per k-mer (LSB-first) into @p d_bit_output.
+     *
+     * Cuts output DRAM and PCIe traffic by 8x compared to byte-per-k-mer output.
+     * K-mer @c i is bit @c (i & 31) of @c d_bit_output[i >> 5]; padding bits past
+     * @c kmerCount() are zeroed.
+     *
+     * Does **not** synchronise the stream.
+     */
+    [[nodiscard]] Result<void> contains_sequence_bitpacked_async(
+        device_span<const char> d_sequence,
+        device_span<uint32_t> d_bit_output,
+        cuda::stream_ref stream = cudaStream_t{}
+    ) const {
+        const uint64_t num_kmers = sequence_kmer_count(d_sequence);
+        if (num_kmers == 0) {
+            return {};
+        }
+        const uint64_t required_words = cuda::ceil_div(num_kmers, uint64_t{32});
+        if (d_bit_output.size() < required_words) {
+            return Err(Error::invalid_argument("bit-packed query output span is too small"));
+        }
+        return launch_contains_sequence_bitpacked(d_sequence, d_bit_output, stream);
+    }
+
+    /**
+     * @brief Queries a host-resident sequence and returns 1 bit per k-mer (LSB-first).
+     */
+    [[nodiscard]] Result<std::vector<uint32_t>> contains_sequence_bitpacked(
+        std::string_view sequence,
+        cuda::stream_ref stream = cudaStream_t{}
+    ) const {
+        if (record_symbol_count(sequence.size()) < Config::k) {
+            return std::vector<uint32_t>{};
+        }
+
+        const uint64_t num_kmers = record_kmer_count(sequence.size());
+        const uint64_t num_words = cuda::ceil_div(num_kmers, uint64_t{32});
+        std::vector<uint32_t> output(num_words);
+        fastx_state_.ensure_bitpacked_result_capacity(num_words);
+        const device_span<uint32_t> d_output{
+            thrust::raw_pointer_cast(fastx_state_.bitpacked_result_buffer_device().data()),
+            num_words
+        };
+        const auto d_sequence = CUSBF_TRY(
+            fastx_state_.staged_sequence_view({sequence.data(), sequence.size()}, stream)
+        );
+        CUSBF_TRY(launch_contains_sequence_bitpacked(d_sequence, d_output, stream));
+        CUSBF_CUDA_TRY(cudaMemcpyAsync(
+            output.data(),
+            d_output.data(),
+            num_words * sizeof(uint32_t),
+            cudaMemcpyDeviceToHost,
+            stream.get()
+        ));
+        CUSBF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+        return output;
+    }
+
+    /**
+     * @brief Async fused query + hit count into a single device @c uint64_t counter.
+     *
+     * Zeroes @p *d_count_out asynchronously on @p stream and accumulates total positive
+     * k-mers without allocating or writing a per-k-mer hit buffer.
+     *
+     * Does **not** synchronise the stream.
+     */
+    [[nodiscard]] Result<void> count_contains_sequence_async(
+        device_span<const char> d_sequence,
+        uint64_t* d_count_out,
+        cuda::stream_ref stream = cudaStream_t{}
+    ) const {
+        if (d_count_out == nullptr) {
+            return Err(Error::invalid_argument("count output pointer must not be null"));
+        }
+        CUSBF_CUDA_TRY(cudaMemsetAsync(d_count_out, 0, sizeof(uint64_t), stream.get()));
+        if (sequence_kmer_count(d_sequence) == 0) {
+            return {};
+        }
+        return launch_count_contains_sequence(d_sequence, d_count_out, stream);
+    }
+
+    /**
+     * @brief Counts positive k-mers in a device-resident sequence with zero hit-buffer writes.
+     */
+    [[nodiscard]] Result<uint64_t> count_contains_sequence_device(
+        device_span<const char> d_sequence,
+        cuda::stream_ref stream = cudaStream_t{}
+    ) const {
+        if (sequence_kmer_count(d_sequence) == 0) {
+            return uint64_t{0};
+        }
+        uint64_t* d_count = fastx_state_.count_device_ptr();
+        CUSBF_TRY(count_contains_sequence_async(d_sequence, d_count, stream));
+        uint64_t total = 0;
+        CUSBF_CUDA_TRY(cudaMemcpyAsync(
+            &total, d_count, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream.get()
+        ));
+        CUSBF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+        return total;
+    }
+
+    /**
+     * @brief Counts positive k-mers in a host-resident sequence with zero hit-buffer writes.
+     */
+    [[nodiscard]] Result<uint64_t> count_contains_sequence(
+        std::string_view sequence,
+        cuda::stream_ref stream = cudaStream_t{}
+    ) const {
+        if (record_symbol_count(sequence.size()) < Config::k) {
+            return uint64_t{0};
+        }
+        const auto d_sequence = CUSBF_TRY(
+            fastx_state_.staged_sequence_view({sequence.data(), sequence.size()}, stream)
+        );
+        return count_contains_sequence_device(d_sequence, stream);
+    }
+
+    /**
      * @brief Queries a dense host-resident record batch and returns aggregate counts.
      *
      * @p batch.sequence stores raw record payloads back-to-back without separators.
@@ -802,7 +984,7 @@ class filter {
      */
     [[nodiscard]] Result<void> clear(cuda::stream_ref stream = cudaStream_t{}) {
         CUSBF_CUDA_TRY(cudaMemsetAsync(
-            thrust::raw_pointer_cast(d_shards_.data()),
+            d_shards_.data(),
             0,
             d_shards_.size() * sizeof(block_type),
             stream.get()
@@ -813,19 +995,23 @@ class filter {
     }
 
     /**
-     * @brief Computes the fraction of set bits in the filter.
+     * @brief Computes the fraction of set Bloom bits in the filter.
      *
      * @return Load factor in [0, 1].
      */
     [[nodiscard]] float load_factor() const {
-        const auto* wordsBegin =
-            reinterpret_cast<const uint64_t*>(thrust::raw_pointer_cast(d_shards_.data()));
+        const auto* words = reinterpret_cast<const uint64_t*>(d_shards_.data());
         const uint64_t totalWords = num_shards_ * Config::blockWordCount;
         const uint64_t setBits = thrust::transform_reduce(
             thrust::device,
-            wordsBegin,
-            wordsBegin + totalWords,
-            [] __device__(uint64_t w) -> uint64_t { return cuda::std::popcount(w); },
+            thrust::counting_iterator<uint64_t>(0),
+            thrust::counting_iterator<uint64_t>(totalWords),
+            [words] __device__(uint64_t i) -> uint64_t {
+                const bool last_word = i % Config::blockWordCount == Config::blockWordCount - 1;
+                return cuda::std::popcount(
+                    words[i] & ~(last_word ? block_type::fullFlag : uint64_t{0})
+                );
+            },
             uint64_t{0},
             cuda::std::plus<uint64_t>()
         );
@@ -842,18 +1028,34 @@ class filter {
         return num_shards_;
     }
 
+    /// @brief Returns the active per-shard spill threshold in bits.
+    [[nodiscard]] uint32_t shard_cap_bits() const noexcept {
+        return static_cast<uint32_t>(shard_cap_bits_);
+    }
+
+    /**
+     * @brief Sets the per-shard fill threshold (in bits) at which new k-mers spill.
+     *
+     * Lowering the cap at higher bits/k-mer budgets (>= 10 bpk) clips the convex FPR tail
+     * of over-loaded shards by redirecting overflow to empty spill shards. The per-word
+     * concurrency ceiling scales alongside the cap with +32 bits of total headroom
+     * (clamped to [16, 62] bits per 64-bit word).
+     */
+    void set_shard_cap_bits(uint32_t cap_bits) noexcept {
+        const uint32_t clamped = std::clamp<uint32_t>(cap_bits, 32u, 224u);
+        shard_cap_bits_ = static_cast<int>(clamped);
+        const uint32_t ceil_bits = std::min<uint32_t>(clamped + 32u, 248u);
+        word_ceiling_ = static_cast<int>(std::clamp<uint32_t>(ceil_bits / 4u, 16u, 62u));
+    }
+
    private:
     uint64_t num_shards_{};
     uint64_t filter_bits_{};
+    int shard_cap_bits_{static_cast<int>(Config::shardCapBits)};
+    int word_ceiling_{static_cast<int>(Config::shardCeilingBits / 4)};
 
-    thrust::device_vector<block_type> d_shards_;
+    detail::DeviceShardBuffer<block_type> d_shards_;
     mutable detail::FastxPipelineState fastx_state_;
-    uint64_t l2_cache_bytes_{};
-    /// Region-grouped insert scratch, see @ref region_insert_chunk_kmers.
-    thrust::device_vector<detail::region_record> d_region_records_;
-    thrust::device_vector<uint32_t> d_region_counts_;
-    /// Recorded after each region-grouped insert, later ones wait on it before reusing scratch.
-    cuda::event region_scratch_idle_{cuda::no_init};
 
     /**
      * @brief Validates record byte ranges against a device-resident sequence.
@@ -985,22 +1187,7 @@ class filter {
              fastx_state_.normalized_sequence_scratch().size()},
             stream
         ));
-        const uint64_t num_kmers = layout.total_hit_count();
-        fastx_state_.ensure_result_capacity(num_kmers);
-        CUSBF_TRY(launch_contains_sequence(
-            d_sequence,
-            device_span<uint8_t>{
-                thrust::raw_pointer_cast(fastx_state_.result_buffer_device().data()), num_kmers
-            },
-            stream
-        ));
-        report.positive_kmers = detail::count_positive_kmers_total<Config>(
-            device_span<const uint8_t>{
-                thrust::raw_pointer_cast(fastx_state_.result_buffer_device().data()), num_kmers
-            },
-            stream
-        );
-        CUSBF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+        report.positive_kmers = CUSBF_TRY(count_contains_sequence_device(d_sequence, stream));
         fastx_state_.release_all();
         return report;
     }
@@ -1288,7 +1475,22 @@ class filter {
             }
 
             [[nodiscard]] Result<void>
-            finish_pipelined(detail::ChunkStreamPair&, size_t&, bool&) const {
+            finish_pipelined(detail::ChunkStreamPair& chunk_streams, size_t& ping, bool& has_inflight) {
+                if (!has_inflight) {
+                    return {};
+                }
+                const cuda::stream_ref last_stream = chunk_streams[(ping - 1U) & 1U];
+                uint64_t total = 0;
+                CUSBF_CUDA_TRY(cudaMemcpyAsync(
+                    &total,
+                    self.fastx_state_.count_device_ptr(),
+                    sizeof(uint64_t),
+                    cudaMemcpyDeviceToHost,
+                    last_stream.get()
+                ));
+                CUSBF_CUDA_TRY(cudaStreamSynchronize(last_stream.get()));
+                report.positive_kmers += total;
+                has_inflight = false;
                 return {};
             }
 
@@ -1400,22 +1602,11 @@ class filter {
         const auto d_sequence = CUSBF_TRY(fastx_state_.stage_sequence_ping(
             ping, fastx_state_.normalized_sequence_ping(slot).view(), active_stream
         ));
-        const uint64_t num_kmers = sequence_kmer_count(d_sequence);
-        fastx_state_.ensure_result_capacity(num_kmers);
-        CUSBF_TRY(launch_contains_sequence(
-            d_sequence,
-            device_span<uint8_t>{
-                thrust::raw_pointer_cast(fastx_state_.result_buffer_device().data()), num_kmers
-            },
-            active_stream
-        ));
-        const uint64_t positive_kmers = detail::count_positive_kmers_total<Config>(
-            device_span<const uint8_t>{
-                thrust::raw_pointer_cast(fastx_state_.result_buffer_device().data()), num_kmers
-            },
-            active_stream
-        );
-        report.positive_kmers += positive_kmers;
+        uint64_t* d_total = fastx_state_.count_device_ptr();
+        if (ping == 0U) {
+            CUSBF_CUDA_TRY(cudaMemsetAsync(d_total, 0, sizeof(uint64_t), active_stream.get()));
+        }
+        CUSBF_TRY(launch_count_contains_sequence(d_sequence, d_total, active_stream));
         has_inflight = true;
         ping += 1;
         return {};
@@ -1769,21 +1960,19 @@ class filter {
             return Err(Error::invalid_argument("dense packed span is too small for num_symbols"));
         }
 
-        constexpr uint64_t symbols_per_word = detail::dense_packed_symbols_per_word<Config>();
-        return insert_kmer_ranges(
-            numKmers, stream, [&](uint64_t first_kmer, uint64_t range_kmers, const auto& sink) {
-                const uint64_t gridSize = cuda::ceil_div(
-                    range_kmers, Config::cudaBlockSize * detail::kInsertSequenceStride
-                );
-                detail::insert_dense_packed_kmers_kernel<Config>
-                    <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                        input.words.data() + first_kmer / symbols_per_word,
-                        range_kmers,
-                        num_shards_,
-                        sink
-                    );
-            }
-        );
+        const uint64_t gridSize =
+            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kInsertSequenceStride);
+        detail::insert_dense_packed_kmers_kernel<Config>
+            <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
+                input.words.data(),
+                numKmers,
+                d_shards_.data(),
+                num_shards_,
+                shard_cap_bits_,
+                word_ceiling_
+            );
+        CUSBF_CUDA_TRY(cudaGetLastError());
+        return {};
     }
 
     Result<void> launch_contains_dense_packed(
@@ -1810,7 +1999,7 @@ class filter {
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
                 input.words.data(),
                 numKmers,
-                thrust::raw_pointer_cast(d_shards_.data()),
+                d_shards_.data(),
                 num_shards_,
                 d_output.data()
             );
@@ -1830,104 +2019,18 @@ class filter {
         if (numKmers == 0) {
             return {};
         }
-        return insert_kmer_ranges(
-            numKmers, stream, [&](uint64_t first_kmer, uint64_t range_kmers, const auto& sink) {
-                const uint64_t gridSize = cuda::ceil_div(
-                    range_kmers, Config::cudaBlockSize * detail::kInsertSequenceStride
-                );
-                detail::insert_sequence_kmers_kernel<Config>
-                    <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                        input.sequence.data() + first_kmer * Config::symbolWidth,
-                        range_kmers,
-                        num_shards_,
-                        sink
-                    );
-            }
-        );
-    }
-
-    /**
-     * @brief K-mers per region-grouped insert pass, or 0 to insert directly.
-     *
-     * Region grouping pays off in a filter several times larger than L2 once a batch
-     * holds about four k-mers per shard, so that runs on the same shard merge in L2.
-     * Below that the scatter pass costs more than the random shard accesses it saves.
-     * The record scratch (one 40 B @ref detail::region_record per shard) is allocated on
-     * first use and kept, and is skipped when it would not fit in free device memory.
-     */
-    [[nodiscard]] Result<uint64_t> region_insert_chunk_kmers(uint64_t numKmers) {
-        constexpr uint64_t min_l2_multiple = 8;
-        constexpr uint64_t min_kmers_per_shard = 4;
-        const uint64_t filter_bytes = num_shards_ * sizeof(block_type);
-        if (filter_bytes < min_l2_multiple * l2_cache_bytes_ ||
-            numKmers < min_kmers_per_shard * num_shards_ ||
-            num_shards_ < (uint64_t{1} << detail::kRegionShardBits)) {
-            return 0;
-        }
-
-        if (d_region_records_.size() != num_shards_) {
-            const uint64_t scratch_bytes = num_shards_ * sizeof(detail::region_record);
-            size_t free_bytes = 0;
-            size_t total_bytes = 0;
-            CUSBF_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (scratch_bytes > free_bytes / 2) {
-                return 0;
-            }
-            cudaEvent_t scratch_idle = nullptr;
-            CUSBF_CUDA_TRY(cudaEventCreateWithFlags(&scratch_idle, cudaEventDisableTiming));
-            region_scratch_idle_ = cuda::event::from_native_handle(scratch_idle);
-            d_region_records_.resize(num_shards_);
-            d_region_counts_.resize(num_shards_ >> detail::kRegionShardBits);
-        }
-
-        // Runs average about (minimizerSpan + 1) / 2 k-mers. Filling 3/4 of the slots on
-        // average leaves headroom for uneven regions, and overflowing runs go direct.
-        constexpr uint64_t align = detail::dense_packed_symbols_per_word<Config>() *
-                                   Config::cudaBlockSize * detail::kInsertSequenceStride;
-        const uint64_t chunk_kmers = num_shards_ * (Config::minimizerSpan + 1) / 2 * 3 / 4;
-        return std::max(align, chunk_kmers / align * align);
-    }
-
-    /**
-     * @brief Inserts @p numKmers k-mers through @p launch_insert, region-grouped when it pays.
-     *
-     * @p launch_insert(first_kmer, range_kmers, sink) launches the insert kernel for one
-     * k-mer range. @p first_kmer is a multiple of the dense-packed symbols per word.
-     */
-    template <typename LaunchInsert>
-    Result<void>
-    insert_kmer_ranges(uint64_t numKmers, cuda::stream_ref stream, LaunchInsert&& launch_insert) {
-        auto* shards = thrust::raw_pointer_cast(d_shards_.data());
-        const uint64_t chunk_kmers = CUSBF_TRY(region_insert_chunk_kmers(numKmers));
-        if (chunk_kmers == 0) {
-            launch_insert(0, numKmers, detail::direct_run_sink<Config>{shards});
-            CUSBF_CUDA_TRY(cudaGetLastError());
-            return {};
-        }
-
-        const uint64_t regions = d_region_counts_.size();
-        const uint32_t region_capacity = 1u << detail::kRegionShardBits;
-        const detail::region_run_sink<Config> sink{
-            shards,
-            thrust::raw_pointer_cast(d_region_records_.data()),
-            thrust::raw_pointer_cast(d_region_counts_.data()),
-            region_capacity,
-        };
-        // Inserts on other streams may still be using the shared scratch.
-        CUSBF_CUDA_TRY(cudaStreamWaitEvent(stream.get(), region_scratch_idle_.get()));
-        for (uint64_t first_kmer = 0; first_kmer < numKmers; first_kmer += chunk_kmers) {
-            CUSBF_CUDA_TRY(
-                cudaMemsetAsync(sink.region_counts, 0, regions * sizeof(uint32_t), stream.get())
+        const uint64_t gridSize =
+            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kInsertSequenceStride);
+        detail::insert_sequence_kmers_kernel<Config>
+            <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
+                input.sequence.data(),
+                numKmers,
+                d_shards_.data(),
+                num_shards_,
+                shard_cap_bits_,
+                word_ceiling_
             );
-            launch_insert(first_kmer, std::min(chunk_kmers, numKmers - first_kmer), sink);
-            detail::apply_region_records_kernel<Config>
-                <<<regions * detail::kRegionApplyBlocks,
-                   detail::kRegionApplyBlockSize,
-                   0,
-                   stream.get()>>>(shards, sink.records, sink.region_counts, region_capacity);
-            CUSBF_CUDA_TRY(cudaGetLastError());
-        }
-        CUSBF_CUDA_TRY(cudaEventRecord(region_scratch_idle_.get(), stream.get()));
+        CUSBF_CUDA_TRY(cudaGetLastError());
         return {};
     }
 
@@ -1951,9 +2054,56 @@ class filter {
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
                 input.sequence.data(),
                 numKmers,
-                thrust::raw_pointer_cast(d_shards_.data()),
+                d_shards_.data(),
                 num_shards_,
                 d_output.data()
+            );
+        CUSBF_CUDA_TRY(cudaGetLastError());
+        return {};
+    }
+
+    Result<void> launch_contains_sequence_bitpacked(
+        device_span<const char> d_sequence,
+        device_span<uint32_t> d_bit_output,
+        cuda::stream_ref stream
+    ) const {
+        const auto input = detail::SequenceKmerInput<Config>{d_sequence};
+        const uint64_t numKmers = input.kmerCount();
+        const uint64_t gridSize =
+            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kContainsSequenceStride);
+
+        detail::contains_sequence_kmers_bitpacked_kernel<Config>
+            <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
+                input.sequence.data(),
+                numKmers,
+                d_shards_.data(),
+                num_shards_,
+                d_bit_output.data()
+            );
+        CUSBF_CUDA_TRY(cudaGetLastError());
+        return {};
+    }
+
+    Result<void> launch_count_contains_sequence(
+        device_span<const char> d_sequence,
+        uint64_t* d_count_out,
+        cuda::stream_ref stream
+    ) const {
+        const auto input = detail::SequenceKmerInput<Config>{d_sequence};
+        const uint64_t numKmers = input.kmerCount();
+        if (numKmers == 0) {
+            return {};
+        }
+        const uint64_t gridSize =
+            cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kContainsSequenceStride);
+
+        detail::count_contains_sequence_kmers_kernel<Config>
+            <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
+                input.sequence.data(),
+                numKmers,
+                d_shards_.data(),
+                num_shards_,
+                d_count_out
             );
         CUSBF_CUDA_TRY(cudaGetLastError());
         return {};

@@ -2,6 +2,8 @@
 #include <array>
 #include <random>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include <cusbf/dense_packed.hpp>
 #include <cusbf/device_span.cuh>
@@ -424,8 +426,6 @@ TEST_F(BloomFilterTest, DeviceRecordBatchQueryMatchesHostContains) {
 
 namespace {
 
-using PaperConfig = cusbf::Config<31, 28, 16, 4>;
-
 std::string randomDna(uint64_t length, uint64_t seed, uint64_t invalid_every) {
     constexpr std::array<char, 4> bases{'A', 'C', 'G', 'T'};
     std::mt19937_64 rng(seed);
@@ -437,80 +437,617 @@ std::string randomDna(uint64_t length, uint64_t seed, uint64_t invalid_every) {
     return sequence;
 }
 
-/// Smallest filter that takes the region-grouped insert path: eight times the L2 size.
-uint64_t regionInsertFilterBits() {
-    int device = 0;
-    int l2_bytes = 0;
-    CUSBF_CUDA_CALL(cudaGetDevice(&device));
-    CUSBF_CUDA_CALL(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device));
-    return cuda::std::bit_ceil(uint64_t{8} * 8 * static_cast<uint64_t>(l2_bytes));
+}  // namespace
+
+// Every m-mer of a two-letter sequence leaves half of its low bits zero, so shard
+// selection must not depend on the low bits of the m-mer alone.
+TEST_F(BloomFilterTest, LowComplexitySequenceSpreadsOverShards) {
+    using Config = cusbf::Config<31, 28, 21, 4>;
+    const auto two_letter_dna = [](uint64_t length, uint64_t seed) {
+        std::mt19937_64 rng(seed);
+        std::string sequence(length, 'A');
+        for (char& base : sequence) {
+            base = (rng() >> 63) != 0 ? 'C' : 'A';
+        }
+        return sequence;
+    };
+
+    // About 21 bits per k-mer, and 2^31 possible k-mers make true hits negligible.
+    cusbf::filter<Config> filter(uint64_t{1} << 22);
+    (void)CUSBF_UNWRAP(filter.insert_sequence(two_letter_dna(200'000, 1)));
+    const auto hits = CUSBF_UNWRAP(filter.contains_sequence(two_letter_dna(1'000'000, 2)));
+
+    const auto positives = static_cast<uint64_t>(std::count(hits.begin(), hits.end(), uint8_t{1}));
+    EXPECT_LT(positives * 100, hits.size());
+}
+
+// Diverged copies of one repeat keep its minimizers but hold different k-mers, far more
+// than the shards of those minimizers can tell apart. Full shards must pass later copies
+// on, and every copy must stay found while shards fill up between inserts.
+TEST_F(BloomFilterTest, RepeatFamilySpillsFromFullShards) {
+    using Config = cusbf::Config<31, 28, 16, 4>;
+    constexpr uint64_t copy_length = 200;
+    constexpr uint64_t inserted_copies = 1000;
+    constexpr uint64_t queried_copies = 1000;
+    const std::string consensus = randomDna(copy_length, 5, 0);
+    std::mt19937_64 rng(6);
+    const auto diverged_copy = [&] {
+        constexpr std::array<char, 4> bases{'A', 'C', 'G', 'T'};
+        std::string copy = consensus;
+        for (char& base : copy) {
+            if (rng() % 10 == 0) {
+                base = bases[rng() >> 62];
+            }
+        }
+        return copy;
+    };
+
+    cusbf::filter<Config> filter(uint64_t{1} << 24);
+    std::unordered_set<std::string> inserted;
+    std::vector<std::string> copies;
+    for (uint64_t i = 0; i < inserted_copies; ++i) {
+        copies.push_back(diverged_copy());
+        (void)CUSBF_UNWRAP(filter.insert_sequence(copies.back()));
+        for (uint64_t start = 0; start + Config::k <= copy_length; ++start) {
+            inserted.insert(copies.back().substr(start, Config::k));
+        }
+    }
+    for (const std::string& copy : copies) {
+        ASSERT_TRUE(allOnes(CUSBF_UNWRAP(filter.contains_sequence(copy))));
+    }
+    // One long query fills whole warps with k-mers that walk the spill chains.
+    std::string all_copies;
+    for (const std::string& copy : copies) {
+        all_copies += copy;
+    }
+    const auto all_hits = CUSBF_UNWRAP(filter.contains_sequence(all_copies));
+    for (uint64_t c = 0; c < copies.size(); ++c) {
+        for (uint64_t start = 0; start + Config::k <= copy_length; ++start) {
+            ASSERT_EQ(all_hits[c * copy_length + start], 1) << "copy " << c << " k-mer " << start;
+        }
+    }
+
+    uint64_t negatives = 0;
+    uint64_t false_positives = 0;
+    for (uint64_t i = 0; i < queried_copies; ++i) {
+        const std::string copy = diverged_copy();
+        const auto hits = CUSBF_UNWRAP(filter.contains_sequence(copy));
+        for (uint64_t start = 0; start < hits.size(); ++start) {
+            if (!inserted.contains(copy.substr(start, Config::k))) {
+                ++negatives;
+                false_positives += hits[start];
+            }
+        }
+    }
+    EXPECT_GT(negatives, queried_copies * 100);
+    EXPECT_LT(false_positives * 20, negatives);
+}
+
+// One insert call races every copy of a repeat into the same few shards, so they can
+// all pass the fill check before any of their bits land. Shards must still stop filling
+// at their ceiling instead of answering yes to every copy of the family.
+TEST_F(BloomFilterTest, ConcurrentRepeatFamilyInsertKeepsFalsePositivesLow) {
+    using Config = cusbf::Config<31, 28, 16, 4>;
+    constexpr uint64_t copy_length = 200;
+    constexpr uint64_t inserted_copies = 1000;
+    constexpr uint64_t queried_copies = 1000;
+    const std::string consensus = randomDna(copy_length, 5, 0);
+    std::mt19937_64 rng(6);
+    const auto diverged_copy = [&] {
+        constexpr std::array<char, 4> bases{'A', 'C', 'G', 'T'};
+        std::string copy = consensus;
+        for (char& base : copy) {
+            if (rng() % 10 == 0) {
+                base = bases[rng() >> 62];
+            }
+        }
+        return copy;
+    };
+
+    std::string family;
+    std::unordered_set<std::string> inserted;
+    for (uint64_t i = 0; i < inserted_copies; ++i) {
+        const std::string copy = diverged_copy();
+        family += copy;
+        family += 'N';
+        for (uint64_t start = 0; start + Config::k <= copy_length; ++start) {
+            inserted.insert(copy.substr(start, Config::k));
+        }
+    }
+    cusbf::filter<Config> filter(uint64_t{1} << 24);
+    (void)CUSBF_UNWRAP(filter.insert_sequence(family));
+    const auto found = CUSBF_UNWRAP(filter.contains_sequence(family));
+    for (uint64_t start = 0; start < found.size(); ++start) {
+        if (family.substr(start, Config::k).find('N') == std::string::npos) {
+            ASSERT_EQ(found[start], 1) << "inserted k-mer at " << start;
+        }
+    }
+
+    uint64_t negatives = 0;
+    uint64_t false_positives = 0;
+    for (uint64_t i = 0; i < queried_copies; ++i) {
+        const std::string copy = diverged_copy();
+        const auto hits = CUSBF_UNWRAP(filter.contains_sequence(copy));
+        for (uint64_t start = 0; start < hits.size(); ++start) {
+            if (!inserted.contains(copy.substr(start, Config::k))) {
+                ++negatives;
+                false_positives += hits[start];
+            }
+        }
+    }
+    EXPECT_GT(negatives, queried_copies * 100);
+    EXPECT_LT(false_positives * 20, negatives);
+}
+
+template <typename Config>
+__global__ void
+applyRunToFirstWord(cusbf::filter_block<Config>* shard, uint64_t mask, bool* applied) {
+    const uint64_t masks[4] = {mask, 0, 0, 0};
+    *applied = cusbf::detail::apply_run<Config>(shard, 0, masks);
+}
+
+// Bit 63 holds data in every word but the last, so it counts toward the word ceiling
+// there: a word at the ceiling takes no new bit and flags its shard full.
+TEST_F(BloomFilterTest, WordCeilingCountsTopBitOutsideLastWord) {
+    using Config = cusbf::Config<31, 28, 16, 4>;
+    using block = cusbf::filter_block<Config>;
+    constexpr int ceiling = Config::shardCeilingBits / 4;
+    for (const int held : {ceiling, ceiling - 1}) {
+        block shard{};
+        // The top held bits, bit 63 among them.
+        shard.words[0] = ~uint64_t{0} << (64 - held);
+        thrust::device_vector<block> d_shard(1, shard);
+        thrust::device_vector<bool> d_applied(1);
+        applyRunToFirstWord<Config><<<1, 1>>>(
+            thrust::raw_pointer_cast(d_shard.data()),
+            uint64_t{1},
+            thrust::raw_pointer_cast(d_applied.data())
+        );
+        CUSBF_CUDA_CALL(cudaDeviceSynchronize());
+        const block after = d_shard[0];
+        const bool applied = d_applied[0];
+        EXPECT_EQ(applied, held < ceiling) << "held " << held;
+        EXPECT_EQ(after.words[0], applied ? shard.words[0] | 1 : shard.words[0]) << "held " << held;
+        EXPECT_EQ((after.words[3] & block::fullFlag) != 0, !applied) << "held " << held;
+    }
+}
+
+// A k-mer that differs from an inserted one only in its first base shares all but its
+// first s-mer with it, so that s-mer's bits must depend on the substituted base.
+TEST_F(BloomFilterTest, FirstBaseSubstitutionIsNotFound) {
+    using Config = cusbf::Config<31, 28, 16, 4>;
+    constexpr uint64_t num_kmers = 5000;
+    const std::string sequence = randomDna(num_kmers + Config::k - 1, 7, 0);
+
+    // Each substituted k-mer stands alone between two invalid bases.
+    std::string queries;
+    for (uint64_t start = 0; start < num_kmers; ++start) {
+        std::string kmer = sequence.substr(start, Config::k);
+        kmer[0] = kmer[0] == 'A' ? 'G' : kmer[0] == 'G' ? 'A' : kmer[0] == 'C' ? 'T' : 'C';
+        queries += kmer;
+        queries += 'N';
+    }
+
+    cusbf::filter<Config> filter(uint64_t{1} << 22);
+    (void)CUSBF_UNWRAP(filter.insert_sequence(sequence));
+    const auto hits = CUSBF_UNWRAP(filter.contains_sequence(queries));
+
+    uint64_t positives = 0;
+    for (uint64_t i = 0; i < num_kmers; ++i) {
+        positives += hits[i * (Config::k + 1)];
+    }
+    EXPECT_LT(positives * 10, num_kmers);
+}
+
+// Packed s-mer keys must set and test the bits the hash slicing selects, with and
+// without the last word's flag bit.
+TEST_F(BloomFilterTest, PackedSmerKeysHoldHashBitAddresses) {
+    auto check = []<typename Config>() {
+        using block = cusbf::filter_block<Config>;
+        static_assert(block::packedKeys);
+        std::mt19937_64 rng(11);
+        for (int n = 0; n < 100000; ++n) {
+            const uint64_t hash = rng();
+            const uint32_t key = block::smerKey(hash);
+            const std::array<uint64_t, 4> expected = {
+                block::template hashBitAddress<0>(hash),
+                block::template hashBitAddress<1>(hash),
+                block::template hashBitAddress<2>(hash),
+                block::template hashBitAddress<3>(hash),
+            };
+            for (uint32_t i = 0; i < 4; ++i) {
+                ASSERT_EQ((key >> (8 * i)) & 0xFFu, expected[i])
+                    << "hash " << hash << " index " << i;
+            }
+        }
+    };
+    check.template operator()<cusbf::Config<31, 25, 18, 4>>();
+    check.template operator()<cusbf::Config<31, 25, 18, 4, 256, cusbf::DnaAlphabet, 0>>();
+}
+
+TEST_F(BloomFilterTest, LowHashCountFindereInsertQueryAndSpillWork) {
+    auto verify = []<typename Config>() {
+        using block = cusbf::filter_block<Config>;
+        static_assert(block::packedKeys);
+
+        // Packed keys must match hashBitAddress and never hit word 3's fullFlag bit.
+        std::mt19937_64 rng(17);
+        for (int n = 0; n < 20000; ++n) {
+            const uint64_t hash = rng();
+            const uint32_t key = block::smerKey(hash);
+            const uint64_t expected0 = block::template hashBitAddress<0>(hash);
+            ASSERT_EQ(key & 0xFFu, expected0);
+            if constexpr (Config::hashCount == 2) {
+                const uint64_t expected1 = block::template hashBitAddress<1>(hash);
+                ASSERT_EQ((key >> 8) & 0xFFu, expected1);
+                if constexpr (block::fullFlag != 0) {
+                    ASSERT_LT(expected1, (uint64_t{1} << block::sectorBitsLog2) - 1);
+                }
+            } else if constexpr (block::fullFlag != 0) {
+                ASSERT_LT(expected0, (uint64_t{1} << block::sectorBitsLog2) - 1);
+            }
+        }
+
+        const std::string inserted = randomDna(10000, 19, 0);
+        const std::string absent = randomDna(20000, 23, 0);
+        cusbf::filter<Config> filter(uint64_t{1} << 17);  // ~13 bits/k-mer
+        ASSERT_EQ(CUSBF_UNWRAP(filter.insert_sequence(inserted)), inserted.size() - Config::k + 1);
+
+        const auto posHits = CUSBF_UNWRAP(filter.contains_sequence(inserted));
+        EXPECT_TRUE(allOnes(posHits));
+
+        const auto negHits = CUSBF_UNWRAP(filter.contains_sequence(absent));
+        const auto fp =
+            static_cast<uint64_t>(std::count(negHits.begin(), negHits.end(), uint8_t{1}));
+        EXPECT_LT(fp * 100, negHits.size());
+    };
+
+    verify.template operator()<cusbf::Config<31, 25, 18, 2>>();
+    verify.template operator()<cusbf::Config<31, 25, 18, 2, 256, cusbf::DnaAlphabet, 0>>();
+    verify.template operator()<cusbf::Config<31, 25, 18, 1>>();
+    verify.template operator()<cusbf::Config<31, 25, 18, 1, 256, cusbf::DnaAlphabet, 0>>();
+
+    static_assert(cusbf::Config<31, 25, 18>::hashCount == 2);
+    static_assert(cusbf::Config<31, 31, 18>::hashCount == 4);
+    static_assert(cusbf::recommended_hash_count(31, 25, 18, 5.4) == 1);
+    static_assert(cusbf::recommended_hash_count(31, 25, 18, 10.7) == 2);
+    static_assert(cusbf::recommended_hash_count(31, 25, 18, 21.4) == 4);
+    static_assert(cusbf::recommended_hash_count(31, 31, 18, 5.4) == 4);
+}
+
+TEST_F(BloomFilterTest, BitPackedAndFusedCountMatchByteQueryAcrossSpillAndTails) {
+    auto verify = []<typename Config>() {
+        // Deliberately tight filter with repeats so both primary and spill chains fire.
+        std::string repeated;
+        const std::string unit = randomDna(400, 101, 0);
+        for (int i = 0; i < 6; ++i) {
+            repeated += unit;
+        }
+        const std::string unique = randomDna(4093, 202, 0);  // non-multiple of 32/1024
+        const std::string absent = randomDna(2051, 303, 0);
+
+        cusbf::filter<Config> filter(uint64_t{1} << 15);  // tight enough to trigger spilling
+        ASSERT_GT(CUSBF_UNWRAP(filter.insert_sequence(repeated)), 0ULL);
+        ASSERT_GT(CUSBF_UNWRAP(filter.insert_sequence(unique)), 0ULL);
+
+        // Mixed query: positive + N-separated + negative + spilled repeats, odd length.
+        const std::string query =
+            unique.substr(0, 1500) + "NNN" + absent + "N" + repeated.substr(0, 900) + "ACG";
+        const auto byte_hits = CUSBF_UNWRAP(filter.contains_sequence(query));
+        const auto bit_hits = CUSBF_UNWRAP(filter.contains_sequence_bitpacked(query));
+        const uint64_t fused_count = CUSBF_UNWRAP(filter.count_contains_sequence(query));
+
+        const uint64_t num_kmers = byte_hits.size();
+        ASSERT_EQ(bit_hits.size(), (num_kmers + 31ULL) / 32ULL);
+
+        uint64_t expected_count = 0;
+        for (uint64_t i = 0; i < num_kmers; ++i) {
+            const uint8_t bit = static_cast<uint8_t>((bit_hits[i >> 5] >> (i & 31ULL)) & 1u);
+            ASSERT_EQ(bit, byte_hits[i]) << "bit-packed mismatch at k-mer " << i;
+            expected_count += byte_hits[i];
+        }
+        // Padding bits past num_kmers in the last word must be zero.
+        const uint32_t rem = static_cast<uint32_t>(num_kmers & 31ULL);
+        if (rem != 0u) {
+            EXPECT_EQ(bit_hits.back() >> rem, 0u);
+        }
+        EXPECT_EQ(fused_count, expected_count);
+    };
+
+    verify.template operator()<cusbf::Config<31, 23, 18, 1>>();
+    verify.template operator()<cusbf::Config<31, 23, 18, 2>>();
+    verify.template operator()<cusbf::Config<31, 23, 18, 4>>();
+}
+
+TEST_F(BloomFilterTest, LongRecordPerRecordAndAggregateQueriesMatchExactCounts) {
+    using Config = cusbf::Config<31, 23, 18, 2>;
+    cusbf::filter<Config> filter(uint64_t{1} << 21);
+
+    // Mix of long (>20 KiB, triggers block-cooperative long-record reduction), short, and empty
+    // records with unaligned hit offsets.
+    const std::string rec0 = randomDna(35001, 401, 0);
+    const std::string rec1 = randomDna(15, 402, 0);  // shorter than k -> 0 hits
+    const std::string rec2 = randomDna(27017, 403, 0);
+    const std::string rec3 = randomDna(19003, 404, 0);
+
+    ASSERT_GT(CUSBF_UNWRAP(filter.insert_sequence(rec0)), 0ULL);
+    ASSERT_GT(CUSBF_UNWRAP(filter.insert_sequence(rec2.substr(0, 12000))), 0ULL);
+
+    cusbf::DenseRecordBatchBuilder batch;
+    batch.appendRecord(rec0);
+    batch.appendRecord(rec1);
+    batch.appendRecord(rec2);
+    batch.appendRecord(rec3);
+
+    const auto agg = CUSBF_UNWRAP(filter.query_record_batch(batch.view()));
+
+    std::vector<uint64_t> per_record_pos;
+    std::vector<uint64_t> manual_pos;
+    const auto detailed = CUSBF_UNWRAP(filter.query_record_batch(
+        batch.view(),
+        [&](const cusbf::RecordQueryView& view) {
+            per_record_pos.push_back(view.positive_kmers);
+            uint64_t sum = 0;
+            for (uint8_t h : view.hits) {
+                sum += h;
+            }
+            manual_pos.push_back(sum);
+        }
+    ));
+
+    ASSERT_EQ(per_record_pos.size(), 4u);
+    EXPECT_EQ(per_record_pos, manual_pos);
+    EXPECT_EQ(per_record_pos[0], rec0.size() - Config::k + 1);
+    EXPECT_EQ(per_record_pos[1], 0ULL);
+    EXPECT_GE(per_record_pos[2], 12000ULL - Config::k + 1);
+    EXPECT_EQ(agg.positive_kmers, detailed.positive_kmers);
+    EXPECT_EQ(agg.queriedKmers, detailed.queriedKmers);
+}
+
+namespace {
+
+std::string reverse_complement_ascii(std::string_view seq) {
+    std::string out(seq.size(), 'N');
+    for (size_t i = 0; i < seq.size(); ++i) {
+        const char c = seq[seq.size() - 1 - i];
+        switch (c) {
+            case 'A':
+            case 'a':
+                out[i] = 'T';
+                break;
+            case 'C':
+            case 'c':
+                out[i] = 'G';
+                break;
+            case 'G':
+            case 'g':
+                out[i] = 'C';
+                break;
+            case 'T':
+            case 't':
+                out[i] = 'A';
+                break;
+            default:
+                out[i] = c;
+                break;
+        }
+    }
+    return out;
+}
+
+std::string make_random_dna(size_t length, uint32_t seed) {
+    static constexpr char kBases[] = "ACGT";
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<size_t> dist(0, 3);
+    std::string seq(length, 'A');
+    for (char& c : seq) {
+        c = kBases[dist(rng)];
+    }
+    return seq;
+}
+
+std::string make_random_protein(size_t length, uint32_t seed) {
+    static constexpr char kAmino[] = "ACDEFGHIKLMNPQRSTVWY";
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<size_t> dist(0, 19);
+    std::string seq(length, 'A');
+    for (char& c : seq) {
+        c = kAmino[dist(rng)];
+    }
+    return seq;
 }
 
 }  // namespace
 
-// Seven k-mers per shard in one batch take the region path in two chunks with a ragged
-// tail. Slices of one k-mer per shard stay on the direct path.
-TEST_F(BloomFilterTest, RegionGroupedInsertMatchesDirectInsert) {
-    const uint64_t filter_bits = regionInsertFilterBits();
-    const uint64_t shards = filter_bits / PaperConfig::filterBlockBits;
-    const uint64_t num_kmers = 7 * shards + 12345;
-    const std::string sequence = randomDna(num_kmers + PaperConfig::k - 1, 1, 1000);
-    const std::string negatives = randomDna(uint64_t{1} << 20, 2, 0);
-    const thrust::device_vector<char> d_sequence(sequence.begin(), sequence.end());
-    const char* d_bases = thrust::raw_pointer_cast(d_sequence.data());
+TEST(FilterTest, NonPowerOfTwoFilterCapacityAndRecall) {
+    using Config = cusbf::Config<31, 23, 18, 2>;
+    // 300,000 bits -> ceil(300000 / 256) = 1172 shards (non-power-of-two).
+    cusbf::filter<Config> filter(300'000ULL);
+    EXPECT_EQ(filter.num_shards(), 1172ULL);
+    EXPECT_EQ(filter.filter_bits(), 1172ULL * 256ULL);
 
-    cusbf::filter<PaperConfig> grouped(filter_bits);
-    (void)CUSBF_UNWRAP(
-        grouped.insert_sequence_async(cusbf::device_span<const char>{d_bases, sequence.size()})
-    );
+    const std::string pos = make_random_dna(20'000, 101);
+    const std::string neg = make_random_dna(40'000, 202);
+    ASSERT_TRUE(filter.insert_sequence(pos).has_value());
 
-    cusbf::filter<PaperConfig> direct(filter_bits);
-    for (uint64_t first = 0; first < num_kmers; first += shards) {
-        const uint64_t kmers = std::min(shards, num_kmers - first);
-        (void)CUSBF_UNWRAP(direct.insert_sequence_async(
-            cusbf::device_span<const char>{d_bases + first, kmers + PaperConfig::k - 1}
-        ));
+    const auto pos_hits = filter.contains_sequence(pos);
+    ASSERT_TRUE(pos_hits.has_value());
+    EXPECT_EQ(pos_hits->size(), pos.size() - Config::k + 1);
+    for (size_t i = 0; i < pos_hits->size(); ++i) {
+        EXPECT_EQ((*pos_hits)[i], 1u) << "false negative at " << i;
     }
-    CUSBF_CUDA_CALL(cudaDeviceSynchronize());
 
-    EXPECT_EQ(grouped.load_factor(), direct.load_factor());
-    EXPECT_EQ(
-        CUSBF_UNWRAP(grouped.contains_sequence(negatives)),
-        CUSBF_UNWRAP(direct.contains_sequence(negatives))
-    );
-
-    const auto hits = CUSBF_UNWRAP(grouped.contains_sequence(sequence));
-    ASSERT_EQ(hits.size(), num_kmers);
-    uint64_t next_valid_start = 0;
-    uint64_t false_negatives = 0;
-    for (uint64_t i = 0; i < sequence.size(); ++i) {
-        if (sequence[i] == 'N') {
-            next_valid_start = i + 1;
-        } else if (i + 1 >= next_valid_start + PaperConfig::k) {
-            false_negatives += hits[i + 1 - PaperConfig::k] == 0;
-        }
-    }
-    EXPECT_EQ(false_negatives, 0);
+    const auto neg_count = filter.count_contains_sequence(neg);
+    ASSERT_TRUE(neg_count.has_value());
+    const double fpr =
+        static_cast<double>(*neg_count) / static_cast<double>(neg.size() - Config::k + 1);
+    EXPECT_LT(fpr, 0.01);
 }
 
-// Region chunks start at dense-packed word boundaries, compare against the byte path.
-TEST_F(BloomFilterTest, RegionGroupedDensePackedInsertMatchesByteSequenceInsert) {
-    const uint64_t filter_bits = regionInsertFilterBits();
-    const uint64_t shards = filter_bits / PaperConfig::filterBlockBits;
-    const uint64_t num_kmers = 7 * shards + 12345;
-    const std::string sequence = randomDna(num_kmers + PaperConfig::k - 1, 3, 0);
-    const std::string negatives = randomDna(uint64_t{1} << 20, 4, 0);
-    const std::vector<uint64_t> packed = cusbf::pack_dense_sequence<PaperConfig>(sequence);
+TEST(FilterTest, AdaptiveShardCapReducesFprPreservingRecall) {
+    using Config = cusbf::Config<31, 23, 18, 2>;
+    EXPECT_EQ(cusbf::recommended_shard_cap_bits(1, 6.0), 144u);
+    EXPECT_EQ(cusbf::recommended_shard_cap_bits(2, 11.0), 120u);
+    EXPECT_EQ(cusbf::recommended_shard_cap_bits(4, 20.0), 128u);
 
-    cusbf::filter<PaperConfig> dense(filter_bits);
-    (void)CUSBF_UNWRAP(dense.insert_dense_packed(packed, sequence.size()));
-    cusbf::filter<PaperConfig> bytes(filter_bits);
-    (void)CUSBF_UNWRAP(bytes.insert_sequence(sequence));
+    const std::string pos = make_random_dna(120'000, 303);
+    const std::string neg = make_random_dna(250'000, 404);
+    const uint64_t filter_bits = 120'000ULL * 11ULL;  // ~11 bpk (non-power-of-two)
 
-    EXPECT_EQ(dense.load_factor(), bytes.load_factor());
-    EXPECT_EQ(
-        CUSBF_UNWRAP(dense.contains_sequence(negatives)),
-        CUSBF_UNWRAP(bytes.contains_sequence(negatives))
+    cusbf::filter<Config> default_cap(filter_bits);
+    cusbf::filter<Config> tighter_cap(filter_bits, 96u);
+    EXPECT_EQ(default_cap.shard_cap_bits(), 144u);
+    EXPECT_EQ(tighter_cap.shard_cap_bits(), 96u);
+
+    ASSERT_TRUE(default_cap.insert_sequence(pos).has_value());
+    ASSERT_TRUE(tighter_cap.insert_sequence(pos).has_value());
+
+    const uint64_t expected_pos = pos.size() - Config::k + 1;
+    EXPECT_EQ(*default_cap.count_contains_sequence(pos), expected_pos);
+    EXPECT_EQ(*tighter_cap.count_contains_sequence(pos), expected_pos);
+
+    const uint64_t fp_default = *default_cap.count_contains_sequence(neg);
+    const uint64_t fp_tighter = *tighter_cap.count_contains_sequence(neg);
+    EXPECT_LE(fp_tighter, fp_default);
+    EXPECT_LT(
+        static_cast<double>(fp_tighter) / static_cast<double>(neg.size() - Config::k + 1), 0.001
     );
-    EXPECT_TRUE(allOnes(CUSBF_UNWRAP(dense.contains_sequence(sequence))));
+}
+
+TEST(FilterTest, CanonicalDnaStrandInvarianceAndSpillExactness) {
+    using Config = cusbf::CanonicalConfig<31, 23, 18, 2>;
+    // Include random DNA, palindromic/tie-heavy anchors, and a heavy repeat block that forces
+    // full-shard spilling through levels 1 and 2 on a compact filter.
+    std::string seq = make_random_dna(16'000, 505);
+    const std::string repeat_core = "ACGTACGTATATGCGCACGT";  // 20 bp palindromic-anchor core
+    for (int i = 0; i < 400; ++i) {
+        seq += repeat_core;
+        seq += make_random_dna(20, 600 + i);
+    }
+    seq += "NNNN";
+    seq += make_random_dna(4'000, 707);
+
+    const std::string rc_seq = reverse_complement_ascii(seq);
+    const std::string neg = make_random_dna(40'000, 808);
+
+    // 1. Without shard spilling, inserting S or rc(S) must produce bit-identical filter state.
+    {
+        const std::string clean = make_random_dna(8'000, 509);
+        const std::string rc_clean = reverse_complement_ascii(clean);
+        cusbf::filter<Config> fwd_clean(1ULL << 20);
+        cusbf::filter<Config> rc_clean_filter(1ULL << 20);
+        ASSERT_TRUE(fwd_clean.insert_sequence(clean).has_value());
+        ASSERT_TRUE(rc_clean_filter.insert_sequence(rc_clean).has_value());
+        EXPECT_FLOAT_EQ(fwd_clean.load_factor(), rc_clean_filter.load_factor());
+        EXPECT_EQ(*fwd_clean.count_contains_sequence(rc_clean), clean.size() - Config::k + 1);
+    }
+
+    // 2. Under heavy repeat spilling (64 KiB filter), concurrent block order can shift which
+    //    k-mers spill first by a fraction of a percent, while recall must remain 100% exact.
+    cusbf::filter<Config> fwd_filter(1ULL << 19);
+    cusbf::filter<Config> rc_filter(1ULL << 19);
+    ASSERT_TRUE(fwd_filter.insert_sequence(seq).has_value());
+    ASSERT_TRUE(rc_filter.insert_sequence(rc_seq).has_value());
+
+    EXPECT_NEAR(fwd_filter.load_factor(), rc_filter.load_factor(), 0.01f);
+
+    // Querying rc(S) against the filter built from S must achieve 100% recall on every valid k-mer.
+    const auto rc_hits = fwd_filter.contains_sequence(rc_seq);
+    ASSERT_TRUE(rc_hits.has_value());
+    const auto fwd_hits = rc_filter.contains_sequence(seq);
+    ASSERT_TRUE(fwd_hits.has_value());
+    ASSERT_EQ(rc_hits->size(), seq.size() - Config::k + 1);
+
+    uint64_t expected_valid = 0;
+    for (size_t i = 0; i + Config::k <= rc_seq.size(); ++i) {
+        const bool valid = rc_seq.substr(i, Config::k).find('N') == std::string::npos;
+        if (valid) {
+            ++expected_valid;
+            EXPECT_EQ((*rc_hits)[i], 1u) << "canonical FN on rc query at " << i;
+        } else {
+            EXPECT_EQ((*rc_hits)[i], 0u) << "invalid N k-mer reported hit at " << i;
+        }
+    }
+    for (size_t i = 0; i + Config::k <= seq.size(); ++i) {
+        const bool valid = seq.substr(i, Config::k).find('N') == std::string::npos;
+        EXPECT_EQ((*fwd_hits)[i], valid ? 1u : 0u) << "canonical mismatch on fwd query at " << i;
+    }
+
+    EXPECT_EQ(*fwd_filter.count_contains_sequence(rc_seq), expected_valid);
+    EXPECT_EQ(*rc_filter.count_contains_sequence(seq), expected_valid);
+
+    const uint64_t neg_fp = *fwd_filter.count_contains_sequence(neg);
+    EXPECT_LT(
+        static_cast<double>(neg_fp) / static_cast<double>(neg.size() - Config::k + 1), 0.005
+    );
+}
+
+TEST(FilterTest, Wide128BitKmerDnaAndProteinRecallAndFpr) {
+    // 1. DNA k = 51 (102 bits -> PackedKmer128), both standard and canonical.
+    {
+        using Config51 = cusbf::Config<51, 23, 18, 2>;
+        using Canon51 = cusbf::CanonicalConfig<51, 23, 18, 2>;
+        const std::string seq = make_random_dna(8'000, 901) + "NN" + make_random_dna(4'000, 902);
+        const std::string rc_seq = reverse_complement_ascii(seq);
+        const std::string neg = make_random_dna(20'000, 903);
+
+        cusbf::filter<Config51> f51(1ULL << 19);
+        ASSERT_TRUE(f51.insert_sequence(seq).has_value());
+        const auto hits51 = f51.contains_sequence(seq);
+        ASSERT_TRUE(hits51.has_value());
+        for (size_t i = 0; i + Config51::k <= seq.size(); ++i) {
+            const bool valid = seq.substr(i, Config51::k).find('N') == std::string::npos;
+            EXPECT_EQ((*hits51)[i], valid ? 1u : 0u) << "DNA k=51 mismatch at " << i;
+        }
+        EXPECT_LT(
+            static_cast<double>(*f51.count_contains_sequence(neg)) /
+                static_cast<double>(neg.size() - Config51::k + 1),
+            0.005
+        );
+
+        cusbf::filter<Canon51> c51(1ULL << 19);
+        ASSERT_TRUE(c51.insert_sequence(seq).has_value());
+        const auto rc_hits51 = c51.contains_sequence(rc_seq);
+        ASSERT_TRUE(rc_hits51.has_value());
+        for (size_t i = 0; i + Canon51::k <= rc_seq.size(); ++i) {
+            const bool valid = rc_seq.substr(i, Canon51::k).find('N') == std::string::npos;
+            EXPECT_EQ((*rc_hits51)[i], valid ? 1u : 0u) << "Canonical DNA k=51 mismatch at " << i;
+        }
+    }
+
+    // 2. DNA k = 64 (128 bits, findereSpan = 42 > 33, anchorSpan = 44 > 33).
+    {
+        using Config64 = cusbf::Config<64, 23, 21, 2>;
+        const std::string seq = make_random_dna(6'000, 904);
+        const std::string neg = make_random_dna(12'000, 905);
+        cusbf::filter<Config64> f64(1ULL << 19);
+        ASSERT_TRUE(f64.insert_sequence(seq).has_value());
+        EXPECT_EQ(*f64.count_contains_sequence(seq), seq.size() - Config64::k + 1);
+        EXPECT_LT(
+            static_cast<double>(*f64.count_contains_sequence(neg)) /
+                static_cast<double>(neg.size() - Config64::k + 1),
+            0.005
+        );
+    }
+
+    // 3. Protein k = 20 (100 bits -> PackedKmer128).
+    {
+        using Protein20 = cusbf::Config<20, 12, 8, 2, 256, cusbf::ProteinAlphabet>;
+        const std::string seq =
+            make_random_protein(6'000, 906) + "*" + make_random_protein(3'000, 907);
+        const std::string neg = make_random_protein(15'000, 908);
+        cusbf::filter<Protein20> fp20(1ULL << 19);
+        ASSERT_TRUE(fp20.insert_sequence(seq).has_value());
+        const auto hits = fp20.contains_sequence(seq);
+        ASSERT_TRUE(hits.has_value());
+        for (size_t i = 0; i + Protein20::k <= seq.size(); ++i) {
+            const bool valid = seq.substr(i, Protein20::k).find('*') == std::string::npos;
+            EXPECT_EQ((*hits)[i], valid ? 1u : 0u) << "Protein k=20 mismatch at " << i;
+        }
+        EXPECT_LT(
+            static_cast<double>(*fp20.count_contains_sequence(neg)) /
+                static_cast<double>(neg.size() - Protein20::k + 1),
+            0.005
+        );
+    }
 }

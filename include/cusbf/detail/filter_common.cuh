@@ -2,6 +2,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cuda/std/bit>
+
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -117,6 +119,62 @@ __host__ __device__ __forceinline__ void forEachHashIndex(Fn&& fn) {
     );
 }
 
+/// @brief Portable 128-bit packed k-mer for k*symbolBits in (64, 128] (DNA k<=64, protein k<=25).
+struct PackedKmer128 {
+    uint64_t hi{0};
+    uint64_t lo{0};
+
+    [[nodiscard]] __host__ __device__ __forceinline__ constexpr bool
+    operator==(const PackedKmer128& o) const noexcept {
+        return hi == o.hi && lo == o.lo;
+    }
+
+    [[nodiscard]] __host__ __device__ __forceinline__ constexpr bool
+    operator<(const PackedKmer128& o) const noexcept {
+        return (hi < o.hi) || (hi == o.hi && lo < o.lo);
+    }
+
+    [[nodiscard]] __host__ __device__ __forceinline__ constexpr PackedKmer128
+    shl(uint32_t shift) const noexcept {
+        if (shift == 0u) {
+            return *this;
+        }
+        if (shift >= 64u) {
+            return {lo << (shift - 64u), 0ULL};
+        }
+        return {(hi << shift) | (lo >> (64u - shift)), lo << shift};
+    }
+
+    [[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
+    extract_u64(uint32_t shift_right, uint64_t mask) const noexcept {
+        if (shift_right == 0u) {
+            return lo & mask;
+        }
+        if (shift_right >= 64u) {
+            return (hi >> (shift_right - 64u)) & mask;
+        }
+        return ((lo >> shift_right) | (hi << (64u - shift_right))) & mask;
+    }
+};
+
+/// @brief Packed k-mer storage type: @c uint64_t when <= 64 bits, @c PackedKmer128 up to 128 bits.
+template <typename Config>
+using packed_kmer_t =
+    cuda::std::conditional_t<(Config::k * Config::symbolBits <= 64), uint64_t, PackedKmer128>;
+
+/// @brief Masks a 128-bit packed k-mer down to its low @p total_bits bits.
+template <uint32_t TotalBits>
+[[nodiscard]] __host__ __device__ __forceinline__ constexpr PackedKmer128
+mask_packed_kmer128(PackedKmer128 x) noexcept {
+    static_assert(TotalBits > 64u && TotalBits <= 128u);
+    if constexpr (TotalBits == 128u) {
+        return x;
+    } else {
+        constexpr uint64_t hi_mask = (uint64_t{1} << (TotalBits - 64u)) - 1ULL;
+        return {x.hi & hi_mask, x.lo};
+    }
+}
+
 /// @brief Bit mask retaining the low @c Length symbols of a packed k-mer.
 template <typename Config, uint64_t Length>
 [[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t packedWindowMask() {
@@ -127,13 +185,91 @@ template <typename Config, uint64_t Length>
     }
 }
 
-/// @brief Extracts an @c m-mer or @c s-mer subwindow from a packed k-mer at @p start.
+/// @brief Extracts an @c m-mer or @c s-mer subwindow from a 64-bit packed k-mer at @p start.
 template <typename Config, uint64_t WindowLength, uint64_t K>
 [[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
 extractPackedSubwindow(uint64_t packed_kmer, uint64_t start) {
     static_assert(WindowLength <= K, "WindowLength must not exceed K");
     return (packed_kmer >> (Config::symbolBits * (K - (start + WindowLength)))) &
            packedWindowMask<Config, WindowLength>();
+}
+
+/// @brief Extracts an @c m-mer, @c s-mer, or anchor subwindow (<= 64 bits) from a 128-bit k-mer.
+template <typename Config, uint64_t WindowLength, uint64_t K>
+[[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
+extractPackedSubwindow(PackedKmer128 packed_kmer, uint64_t start) {
+    static_assert(WindowLength <= K, "WindowLength must not exceed K");
+    static_assert(WindowLength * Config::symbolBits <= 64, "Extracted subwindow must fit in 64b");
+    const uint32_t shift = static_cast<uint32_t>(Config::symbolBits * (K - (start + WindowLength)));
+    return packed_kmer.extract_u64(shift, packedWindowMask<Config, WindowLength>());
+}
+
+/// @brief Low 64 bits of a 64-bit or 128-bit packed k-mer.
+[[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
+packed_kmer_low_u64(uint64_t x) noexcept {
+    return x;
+}
+
+[[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
+packed_kmer_low_u64(PackedKmer128 x) noexcept {
+    return x.lo;
+}
+
+/// @brief Reverse complement of a packed 2-bit DNA window of width @p Width (1..32).
+/// Matches @ref DnaAlphabet (A=00 <-> T=10, C=01 <-> G=11, complement = XOR 0b10 per base).
+template <uint64_t Width>
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+reverse_complement_dna(uint64_t x) noexcept {
+    static_assert(Width >= 1 && Width <= 32, "64-bit DNA reverse complement requires 1..32 bases");
+    uint64_t r = cuda::std::bit_reverse(x);
+    // Swap the 2 bits inside each reversed base pair and complement (XOR 0b10 per base) in one step.
+    r = ((~r & 0x5555555555555555ULL) << 1) | ((r >> 1) & 0x5555555555555555ULL);
+    if constexpr (Width < 32) {
+        r >>= (64u - 2u * static_cast<uint32_t>(Width));
+    }
+    return r;
+}
+
+/// @brief Reverse complement of a 128-bit packed DNA window of width @p Width (33..64).
+template <uint64_t Width>
+[[nodiscard]] __host__ __device__ __forceinline__ PackedKmer128
+reverse_complement_dna(PackedKmer128 x) noexcept {
+    static_assert(Width > 32 && Width <= 64, "128-bit DNA reverse complement requires 33..64 bases");
+    constexpr uint64_t hi_bases = Width - 32;
+    const uint64_t rc_lo = reverse_complement_dna<32>(x.lo);
+    const uint64_t rc_hi = reverse_complement_dna<hi_bases>(x.hi);
+    if constexpr (hi_bases == 32) {
+        return {rc_lo, rc_hi};
+    } else {
+        constexpr uint32_t shift = static_cast<uint32_t>(2u * hi_bases);
+        return {rc_lo >> (64u - shift), (rc_lo << shift) | rc_hi};
+    }
+}
+
+/// @brief Slides a 64-bit reverse-complement DNA window forward by one incoming 2-bit base.
+template <uint64_t Width>
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+slide_reverse_complement_dna(uint64_t rc, uint64_t new_base) noexcept {
+    static_assert(Width >= 1 && Width <= 32);
+    const uint64_t comp = (new_base & 3ULL) ^ 2ULL;
+    return (rc >> 2) | (comp << (2u * static_cast<uint32_t>(Width - 1)));
+}
+
+/// @brief Slides a 128-bit reverse-complement DNA window forward by one incoming 2-bit base.
+template <uint64_t Width>
+[[nodiscard]] __host__ __device__ __forceinline__ PackedKmer128
+slide_reverse_complement_dna(PackedKmer128 rc, uint64_t new_base) noexcept {
+    static_assert(Width > 32 && Width <= 64);
+    constexpr uint32_t hi_shift = static_cast<uint32_t>(2u * (Width - 33));
+    const uint64_t comp = (new_base & 3ULL) ^ 2ULL;
+    return {(rc.hi >> 2) | (comp << hi_shift), (rc.lo >> 2) | (rc.hi << 62)};
+}
+
+/// @brief Canonical form @c min(x, reverse_complement(x)) of a packed DNA window.
+template <uint64_t Width, typename T>
+[[nodiscard]] __host__ __device__ __forceinline__ T canonical_dna(T x) noexcept {
+    const T rc = reverse_complement_dna<Width>(x);
+    return (rc < x) ? rc : x;
 }
 
 /// @brief 64-bit atomic OR used for sectorized Bloom inserts.

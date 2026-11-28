@@ -196,13 +196,13 @@ constexpr __host__ __device__ __forceinline__ uint64_t hash64(uint64_t key) {
 }
 
 /**
- * @brief Fast 64-bit hash sufficient for uniform minimizer selection.
+ * @brief Fast 64-bit hash of the m-mer that selects a k-mer's shard.
  *
- * A single Knuth multiplicative step — provides enough uniformity for
- * shard selection without the full avalanche quality of @ref hash64.
+ * A single Knuth multiplicative step. Its low bits depend only on the low bits of
+ * @p key, so shard selection mixes the result again (@ref hash64).
  *
  * @param key Packed m-mer input.
- * @return Hash value used to select the minimum (minimizer).
+ * @return Hash value of the m-mer.
  */
 constexpr __host__ __device__ __forceinline__ uint64_t minimizer_hash64(uint64_t key) {
     return key * 0x9E3779B97F4A7C15ULL;
