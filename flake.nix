@@ -28,7 +28,7 @@
           };
 
           lib = pkgs.lib;
-          cudaPkgs = pkgs.cudaPackages_13_2;
+          cudaPkgs = pkgs.cudaPackages_13_5;
           llvmPkgs = pkgs.llvmPackages_22;
 
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
@@ -44,7 +44,7 @@
               cuda_nvcc
               cuda_crt
               cuda_cudart
-              cuda_cccl
+              cccl
               cuda_profiler_api.include
               cuda_cuobjdump
               cuda_nvdisasm
@@ -123,11 +123,14 @@
                   - --cuda-path=${cuda.path}
                   - -D__INTELLISENSE__
                   - -D__CLANGD__
+                  - -I$(pwd)/subprojects/cccl/libcudacxx/include
+                  - -I$(pwd)/subprojects/cccl/cub
+                  - -I$(pwd)/subprojects/cccl/thrust
                   - -I${cuda.path}/include
                   - -I$(pwd)/include
                   - -I$(pwd)/subprojects/cuco/include
-                  - -I$(pwd)/subprojects/zlib-1.3.1
-                  - -I$(pwd)/subprojects/googletest-1.17.0/googletest/include
+                  - -I$(pwd)/subprojects/zlib-1.3.2
+                  - -I$(pwd)/subprojects/googletest-1.18.0/googletest/include
                   - -D__LIBCUDAXX__STD_VER=${cuda.version.major}
                   - -D__CUDACC_VER_MAJOR__=${cuda.version.major}
                   - -D__CUDACC_VER_MINOR__=${cuda.version.minor}

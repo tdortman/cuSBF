@@ -2,16 +2,26 @@
 
 [Documentation](https://docs.rs/bzip2)
 
-A streaming compression/decompression library for rust with bindings to libbz2.
+A streaming bzip2 compression/decompression library for rust.
 
-```toml
-# Cargo.toml
-[dependencies]
-bzip2 = "0.4"
+## Features
+
+*`bzip2-sys`*
+
+Attempt to use the system `libbz2`. When `libbz2` is not available, built from source.
+A from-source build requires a functional C toolchain for your target, and may not
+work for all targets (in particular webassembly).
+
+```sh
+bzip2 = { version = "0.5.1", default-features = false, features = ["bzip2-sys"] }
 ```
 
+*`static`*
 
-# License
+Always build `libbz2` from C source, and statically link it. This flag is only meaningful when `bzip2-sys` is used,
+and has no effect when the default `libbz2-rs-sys` is used as the bzip2 implementation.
+
+## License
 
 This project is licensed under either of
 

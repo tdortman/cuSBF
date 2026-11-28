@@ -3,11 +3,6 @@
 use std::io::prelude::*;
 use std::io::{self, BufReader};
 
-#[cfg(feature = "tokio")]
-use futures::Poll;
-#[cfg(feature = "tokio")]
-use tokio_io::{AsyncRead, AsyncWrite};
-
 use crate::bufread;
 use crate::stream::Stream;
 
@@ -28,6 +23,8 @@ impl<R: Read> XzEncoder<R> {
     /// to read compress output to the give output stream.
     ///
     /// The `level` argument here is typically 0-9 with 6 being a good default.
+    /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+    /// [`crate::stream::PRESET_EXTREME`] (for example, `6 | crate::stream::PRESET_EXTREME`).
     #[inline]
     pub fn new(r: R, level: u32) -> XzEncoder<R> {
         XzEncoder {
@@ -39,6 +36,8 @@ impl<R: Read> XzEncoder<R> {
     /// to read compress output to the give output stream.
     ///
     /// The `level` argument here is typically 0-9 with 6 being a good default.
+    /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+    /// [`crate::stream::PRESET_EXTREME`] (for example, `6 | crate::stream::PRESET_EXTREME`).
     #[cfg(feature = "parallel")]
     pub fn new_parallel(r: R, level: u32) -> XzEncoder<R> {
         XzEncoder {
@@ -107,9 +106,6 @@ impl<R: Read> Read for XzEncoder<R> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<R: AsyncRead> AsyncRead for XzEncoder<R> {}
-
 impl<W: Write + Read> Write for XzEncoder<W> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -122,19 +118,12 @@ impl<W: Write + Read> Write for XzEncoder<W> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<R: AsyncWrite + Read> AsyncWrite for XzEncoder<R> {
-    #[inline]
-    fn shutdown(&mut self) -> Poll<(), io::Error> {
-        self.get_mut().shutdown()
-    }
-}
-
 impl<R: Read> XzDecoder<R> {
     /// Create a new decompression stream, which will read compressed
     /// data from the given input stream, and decompress one xz stream.
     /// It may also consume input data that follows the xz stream.
-    /// Use [`xz::bufread::XzDecoder`] instead to process a mix of xz and non-xz data.
+    /// Use [`bufread::XzDecoder`] instead to
+    /// process a mix of xz and non-xz data.
     #[inline]
     pub fn new(r: R) -> XzDecoder<R> {
         XzDecoder {
@@ -145,7 +134,7 @@ impl<R: Read> XzDecoder<R> {
     /// Create a new parallel decompression stream, which will read compressed
     /// data from the given input stream, and decompress one xz stream.
     /// It may also consume input data that follows the xz stream.
-    /// Use [`xz::bufread::XzDecoder`] instead to process a mix of xz and non-xz data.
+    /// Use [`bufread::XzDecoder`] instead to process a mix of xz and non-xz data.
     #[cfg(feature = "parallel")]
     #[inline]
     pub fn new_parallel(r: R) -> XzDecoder<R> {
@@ -222,9 +211,6 @@ impl<R: Read> Read for XzDecoder<R> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<R: AsyncRead + Read> AsyncRead for XzDecoder<R> {}
-
 impl<W: Write + Read> Write for XzDecoder<W> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -237,18 +223,10 @@ impl<W: Write + Read> Write for XzDecoder<W> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<R: AsyncWrite + Read> AsyncWrite for XzDecoder<R> {
-    #[inline]
-    fn shutdown(&mut self) -> Poll<(), io::Error> {
-        self.get_mut().shutdown()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::LzmaOptions;
+    use crate::stream::{LzmaOptions, PRESET_EXTREME};
     use quickcheck::quickcheck;
     use rand::{thread_rng, Rng};
     use std::iter;
@@ -339,6 +317,16 @@ mod tests {
     }
 
     #[test]
+    fn extreme_preset_round_trip() {
+        let m = vec![7u8; 128 * 1024 + 1];
+        let c = XzEncoder::new(&m[..], 6 | PRESET_EXTREME);
+        let mut d = XzDecoder::new(c);
+        let mut data = Vec::new();
+        d.read_to_end(&mut data).unwrap();
+        assert_eq!(data, m);
+    }
+
+    #[test]
     fn qc_lzma1() {
         quickcheck(test as fn(_) -> _);
         fn test(v: Vec<u8>) -> bool {
@@ -378,6 +366,17 @@ mod tests {
             r.read_to_end(&mut v2).unwrap();
             v == v2
         }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn extreme_preset_round_trip_parallel() {
+        let m = vec![9u8; 128 * 1024 + 1];
+        let c = XzEncoder::new_parallel(&m[..], 6 | PRESET_EXTREME);
+        let mut d = XzDecoder::new(c);
+        let mut data = Vec::new();
+        d.read_to_end(&mut data).unwrap();
+        assert_eq!(data, m);
     }
 
     #[cfg(feature = "parallel")]

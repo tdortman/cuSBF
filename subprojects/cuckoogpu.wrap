@@ -1,4 +1,4 @@
 [wrap-git]
 url = https://github.com/tdortman/Cuckoo-GPU.git
-revision = a0fc21594fe47bc9542e1b64d5c85303fb4c265e
+revision = 2ceb9f450f6a06cd13e4fabcf046c6fc5076118e
 depth = 1

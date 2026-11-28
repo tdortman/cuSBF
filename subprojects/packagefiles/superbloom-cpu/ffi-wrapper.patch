@@ -1,10 +1,10 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 2497492..a58b47a 100644
+index cf45f6b..7a4dd1b 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -3,6 +3,9 @@ name = "superbloom"
- version = "0.1.0"
- edition = "2024"
+@@ -5,6 +5,9 @@ edition = "2024"
+ license-file = "LICENSE"
+ description = "Fast bloom filter for k-mer indexation "
  
 +[lib]
 +crate-type = ["staticlib", "lib"]
@@ -207,7 +207,7 @@ index 0000000..f9a4b58
 +    });
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index e361906..0be3da3 100644
+index f6cdd87..b5c53f6 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -27,6 +27,7 @@

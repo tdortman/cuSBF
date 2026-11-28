@@ -1,0 +1,29 @@
+diff --git a/lib/decompress_template.h b/lib/decompress_template.h
+index 6c105a3..ed32574 100644
+--- a/lib/decompress_template.h
++++ b/lib/decompress_template.h
+@@ -586,6 +586,8 @@ match_decoded:
+ 		 * Copy the match.  On most CPUs the fastest method is a
+ 		 * word-at-a-time copy, unconditionally copying about 5 words
+ 		 * since this is enough for most matches without being too much.
++		 * Short matches copy only two words to avoid redundant
++		 * loads and stores when the match fits within those words.
+ 		 *
+ 		 * The normal word-at-a-time copy works for offset >= WORDBYTES,
+ 		 * which is most cases.  The case of offset == 1 is also common
+@@ -605,6 +607,7 @@ match_decoded:
+ 			store_word_unaligned(load_word_unaligned(src), dst);
+ 			src += WORDBYTES;
+ 			dst += WORDBYTES;
++			if (length > 2 * WORDBYTES) {
+ 			store_word_unaligned(load_word_unaligned(src), dst);
+ 			src += WORDBYTES;
+ 			dst += WORDBYTES;
+@@ -631,6 +634,7 @@ match_decoded:
+ 				src += WORDBYTES;
+ 				dst += WORDBYTES;
+ 			}
++			}
+ 		} else if (UNALIGNED_ACCESS_IS_FAST && offset == 1) {
+ 			machine_word_t v;
+ 

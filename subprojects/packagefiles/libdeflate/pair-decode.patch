@@ -1,0 +1,144 @@
+diff --git a/lib/decompress_template.h b/lib/decompress_template.h
+index 8c874c3..6c105a3 100644
+--- a/lib/decompress_template.h
++++ b/lib/decompress_template.h
+@@ -67,7 +67,7 @@ FUNCNAME(struct libdeflate_decompressor * restrict d,
+ 	unsigned num_litlen_syms;
+ 	unsigned num_offset_syms;
+ 	bitbuf_t litlen_tablemask;
+-	u32 entry;
++	u64 entry;
+ 
+ next_block:
+ 	/* Starting to read the next block */
+@@ -330,6 +330,7 @@ next_block:
+ 
+ 	SAFETY_CHECK(build_offset_decode_table(d, num_litlen_syms, num_offset_syms));
+ 	SAFETY_CHECK(build_litlen_decode_table(d, num_litlen_syms, num_offset_syms));
++	build_pair_decode_table(d);
+ have_decode_tables:
+ 	litlen_tablemask = BITMASK(d->litlen_tablebits);
+ 
+@@ -344,7 +345,7 @@ have_decode_tables:
+ 	if (in_next >= in_fastloop_end || out_next >= out_fastloop_end)
+ 		goto generic_loop;
+ 	REFILL_BITS_IN_FASTLOOP();
+-	entry = d->u.litlen_decode_table[bitbuf & litlen_tablemask];
++	entry = d->pair_decode_table[bitbuf & BITMASK(LITLEN_TABLEBITS)];
+ 	do {
+ 		u32 length, offset, lit;
+ 		const u8 *src;
+@@ -388,7 +389,7 @@ have_decode_tables:
+ 							 LITLEN_TABLEBITS)) {
+ 				/* 1st extra fast literal */
+ 				lit = entry >> 16;
+-				entry = d->u.litlen_decode_table[bitbuf & litlen_tablemask];
++				entry = d->pair_decode_table[bitbuf & BITMASK(LITLEN_TABLEBITS)];
+ 				saved_bitbuf = bitbuf;
+ 				bitbuf >>= (u8)entry;
+ 				bitsleft -= entry;
+@@ -396,7 +397,7 @@ have_decode_tables:
+ 				if (entry & HUFFDEC_LITERAL) {
+ 					/* 2nd extra fast literal */
+ 					lit = entry >> 16;
+-					entry = d->u.litlen_decode_table[bitbuf & litlen_tablemask];
++					entry = d->pair_decode_table[bitbuf & BITMASK(LITLEN_TABLEBITS)];
+ 					saved_bitbuf = bitbuf;
+ 					bitbuf >>= (u8)entry;
+ 					bitsleft -= entry;
+@@ -409,7 +410,7 @@ have_decode_tables:
+ 						 * count as one of the extras.
+ 						 */
+ 						lit = entry >> 16;
+-						entry = d->u.litlen_decode_table[bitbuf & litlen_tablemask];
++						entry = d->pair_decode_table[bitbuf & BITMASK(LITLEN_TABLEBITS)];
+ 						REFILL_BITS_IN_FASTLOOP();
+ 						*out_next++ = lit;
+ 						continue;
+@@ -427,7 +428,7 @@ have_decode_tables:
+ 				STATIC_ASSERT(CAN_CONSUME_AND_THEN_PRELOAD(
+ 						LITLEN_TABLEBITS, LITLEN_TABLEBITS));
+ 				lit = entry >> 16;
+-				entry = d->u.litlen_decode_table[bitbuf & litlen_tablemask];
++				entry = d->pair_decode_table[bitbuf & BITMASK(LITLEN_TABLEBITS)];
+ 				REFILL_BITS_IN_FASTLOOP();
+ 				*out_next++ = lit;
+ 				continue;
+@@ -439,6 +440,15 @@ have_decode_tables:
+ 		 * subtable pointer entry, or an end-of-block entry.  Detect the
+ 		 * two unlikely cases by testing the HUFFDEC_EXCEPTIONAL flag.
+ 		 */
++		if (entry & HUFFDEC_PAIR) {
++			unsigned extra = (entry >> 8) & 0xf;
++			length = (entry >> 16) & 0x1ff;
++			offset = (entry >> 32) +
++				 ((saved_bitbuf >> ((u8)entry - extra)) & BITMASK(extra));
++			if (unlikely((u8)bitsleft < LITLEN_TABLEBITS))
++				REFILL_BITS_IN_FASTLOOP();
++			goto match_decoded;
++		}
+ 		if (unlikely(entry & HUFFDEC_EXCEPTIONAL)) {
+ 			/* Subtable pointer or end-of-block entry */
+ 
+@@ -546,6 +556,7 @@ have_decode_tables:
+ 		offset = entry >> 16;
+ 		offset += EXTRACT_VARBITS8(saved_bitbuf, entry) >> (u8)(entry >> 8);
+ 
++match_decoded:
+ 		/* Validate the match offset; needed even in the fastloop. */
+ 		SAFETY_CHECK(offset <= out_next - (const u8 *)out);
+ 		src = out_next - offset;
+@@ -568,7 +579,7 @@ have_decode_tables:
+ 			LITLEN_TABLEBITS) &&
+ 		    unlikely((u8)bitsleft < LITLEN_TABLEBITS - PRELOAD_SLACK))
+ 			REFILL_BITS_IN_FASTLOOP();
+-		entry = d->u.litlen_decode_table[bitbuf & litlen_tablemask];
++		entry = d->pair_decode_table[bitbuf & BITMASK(LITLEN_TABLEBITS)];
+ 		REFILL_BITS_IN_FASTLOOP();
+ 
+ 		/*
+diff --git a/lib/deflate_decompress.c b/lib/deflate_decompress.c
+index d5af5eb..7e5a54e 100644
+--- a/lib/deflate_decompress.c
++++ b/lib/deflate_decompress.c
+@@ -665,6 +665,7 @@ struct libdeflate_decompressor {
+ 	} u;
+ 
+ 	u32 offset_decode_table[OFFSET_ENOUGH];
++	u64 pair_decode_table[1U << LITLEN_TABLEBITS];
+ 
+ 	/* used only during build_decode_table() */
+ 	u16 sorted_syms[DEFLATE_MAX_NUM_SYMS];
+@@ -1065,6 +1066,32 @@ build_offset_decode_table(struct libdeflate_decompressor *d,
+ 				  NULL);
+ }
+ 
++#define HUFFDEC_PAIR 0x40000000U
++
++static void build_pair_decode_table(struct libdeflate_decompressor *d)
++{
++	unsigned key;
++	for (key = 0; key < (1U << LITLEN_TABLEBITS); key++) {
++		u32 le = d->u.litlen_decode_table[key & BITMASK(d->litlen_tablebits)];
++		u64 result = le;
++		unsigned length_bits = (u8)le;
++		if (!(le & (HUFFDEC_LITERAL | HUFFDEC_EXCEPTIONAL)) &&
++		    length_bits <= LITLEN_TABLEBITS) {
++			u32 de = d->offset_decode_table[(key >> length_bits) & BITMASK(OFFSET_TABLEBITS)];
++			unsigned prefix = length_bits + ((de >> 8) & 0x3f);
++			if (!(de & HUFFDEC_EXCEPTIONAL) && prefix <= LITLEN_TABLEBITS) {
++				unsigned length = (le >> 16) + ((key & BITMASK(length_bits)) >> (u8)(le >> 8));
++				unsigned extra = (u8)de - ((de >> 8) & 0x3f);
++				if (length <= 32) {
++					result = ((u64)(de >> 16) << 32) | HUFFDEC_PAIR |
++						 ((u64)length << 16) | (extra << 8) | (prefix + extra);
++				}
++			}
++		}
++		d->pair_decode_table[key] = result;
++	}
++}
++
+ /*****************************************************************************
+  *                         Main decompression routine
+  *****************************************************************************/

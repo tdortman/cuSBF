@@ -3,11 +3,6 @@
 use std::io;
 use std::io::prelude::*;
 
-#[cfg(feature = "tokio")]
-use futures::Poll;
-#[cfg(feature = "tokio")]
-use tokio_io::{AsyncRead, AsyncWrite};
-
 #[cfg(feature = "parallel")]
 use crate::stream::MtStreamBuilder;
 use crate::stream::{Action, Check, Status, Stream};
@@ -35,6 +30,8 @@ impl<R: BufRead> XzEncoder<R> {
     /// stream and emit the compressed stream.
     ///
     /// The `level` argument here is typically 0-9 with 6 being a good default.
+    /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+    /// [`crate::stream::PRESET_EXTREME`] (for example, `6 | crate::stream::PRESET_EXTREME`).
     #[inline]
     pub fn new(r: R, level: u32) -> XzEncoder<R> {
         let stream = Stream::new_easy_encoder(level, Check::Crc64).unwrap();
@@ -45,6 +42,8 @@ impl<R: BufRead> XzEncoder<R> {
     /// stream and emit the compressed stream.
     ///
     /// The `level` argument here is typically 0-9 with 6 being a good default.
+    /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+    /// [`crate::stream::PRESET_EXTREME`] (for example, `6 | crate::stream::PRESET_EXTREME`).
     #[cfg(feature = "parallel")]
     pub fn new_parallel(r: R, level: u32) -> XzEncoder<R> {
         let stream = MtStreamBuilder::new()
@@ -116,6 +115,10 @@ impl<R> XzEncoder<R> {
 impl<R: BufRead> Read for XzEncoder<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         loop {
             let (read, consumed, eof, ret);
             {
@@ -130,21 +133,18 @@ impl<R: BufRead> Read for XzEncoder<R> {
             };
             self.obj.consume(consumed);
 
-            ret.unwrap();
+            ret?;
 
             // If we haven't ready any data and we haven't hit EOF yet, then we
             // need to keep asking for more data because if we return that 0
             // bytes of data have been read then it will be interpreted as EOF.
-            if read == 0 && !eof && !buf.is_empty() {
+            if read == 0 && !eof {
                 continue;
             }
             return Ok(read);
         }
     }
 }
-
-#[cfg(feature = "tokio")]
-impl<R: AsyncRead + BufRead> AsyncRead for XzEncoder<R> {}
 
 impl<W: Write> Write for XzEncoder<W> {
     #[inline]
@@ -155,14 +155,6 @@ impl<W: Write> Write for XzEncoder<W> {
     #[inline]
     fn flush(&mut self) -> io::Result<()> {
         self.get_mut().flush()
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl<R: AsyncWrite> AsyncWrite for XzEncoder<R> {
-    #[inline]
-    fn shutdown(&mut self) -> Poll<(), io::Error> {
-        self.get_mut().shutdown()
     }
 }
 
@@ -249,6 +241,10 @@ impl<R> XzDecoder<R> {
 impl<R: BufRead> Read for XzDecoder<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         loop {
             let (read, consumed, eof, ret);
             {
@@ -265,8 +261,8 @@ impl<R: BufRead> Read for XzDecoder<R> {
             self.obj.consume(consumed);
 
             let status = ret?;
-            if read > 0 || eof || buf.is_empty() {
-                if read == 0 && status != Status::StreamEnd && !buf.is_empty() {
+            if read > 0 || eof || status == Status::StreamEnd {
+                if read == 0 && status != Status::StreamEnd {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "premature eof",
@@ -284,9 +280,6 @@ impl<R: BufRead> Read for XzDecoder<R> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<R: AsyncRead + BufRead> AsyncRead for XzDecoder<R> {}
-
 impl<W: Write> Write for XzDecoder<W> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -296,14 +289,6 @@ impl<W: Write> Write for XzDecoder<W> {
     #[inline]
     fn flush(&mut self) -> io::Result<()> {
         self.get_mut().flush()
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl<R: AsyncWrite> AsyncWrite for XzDecoder<R> {
-    #[inline]
-    fn shutdown(&mut self) -> Poll<(), io::Error> {
-        self.get_mut().shutdown()
     }
 }
 

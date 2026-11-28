@@ -2,8 +2,8 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const SKIP_FILENAMES: &[&str] = &["crc32_small", "crc64_small"];
-const MIN_LIBLZMA: &str = "5.6.2";
+const SKIP_FILENAMES: &[&str] = &["crc32_small", "crc64_small", "crc_clmul_consts_gen"];
+const MIN_LIBLZMA: &str = "5.8.0";
 
 fn main() {
     let target = env::var("TARGET").unwrap();
@@ -19,11 +19,17 @@ fn main() {
     //
     // Otherwise, check the system to see if it has a lzma library already
     // installed that we can use.
-    let pkg = pkg_config::Config::new()
-        .atleast_version(MIN_LIBLZMA)
-        .probe("liblzma");
-    if !want_static && !msvc && pkg.is_ok() {
-        return;
+    let mut config = pkg_config::Config::new();
+    // Skip liblzma version check if `uncheck_liblzma_version` feature flag enabled.
+    if !cfg!(feature = "uncheck_liblzma_version") {
+        config.atleast_version(MIN_LIBLZMA);
+    }
+    if !want_static && !msvc {
+        let pkg = config.probe("liblzma");
+
+        if pkg.is_ok() {
+            return;
+        }
     }
 
     let want_parallel = cfg!(feature = "parallel");

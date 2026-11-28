@@ -8,7 +8,7 @@
 //!
 //! # Examples
 //!
-//! ```
+//! ```no_run
 //! use liblzma::read::{XzDecoder, XzEncoder};
 //! use std::io::prelude::*;
 //!
@@ -28,7 +28,7 @@
 //! library is not required at runtime:
 //!
 //! ```toml
-//! liblzma = { version = "0.3", features = ["static"] }
+//! liblzma = { version = "0.4", features = ["static"] }
 //! ```
 //!
 //! # Multithreading
@@ -37,30 +37,19 @@
 //! feature of this crate:
 //!
 //! ```toml
-//! liblzma = { version = "0.3", features = ["parallel"] }
+//! liblzma = { version = "0.4", features = ["parallel"] }
 //! ```
 //!
 //! # Async I/O
 //!
-//! This crate optionally can support async I/O streams with the Tokio stack via
-//! the `tokio` feature of this crate:
+//! Dropped `tokio` support since 0.4.0.
+//! If you need to use async I/O, use `async-compression` crate with `lzma` feature flag.
 //!
 //! ```toml
-//! liblzma = { version = "0.3", features = ["tokio"] }
+//! async-compression = { version = "0.4", features = ["lzma"] }
 //! ```
-//!
-//! All methods are internally capable of working with streams that may return
-//! `ErrorKind::WouldBlock` when they're not ready to perform the particular
-//! operation.
-//!
-//! Note that care needs to be taken when using these objects, however. The
-//! Tokio runtime, in particular, requires that data is fully flushed before
-//! dropping streams. For compatibility with blocking streams all streams are
-//! flushed/written when they are dropped, and this is not always a suitable
-//! time to perform I/O. If I/O streams are flushed before drop, however, then
-//! these operations will be a noop.
 
-#![doc(html_root_url = "https://docs.rs/liblzma/0.3.6")]
+#![doc(html_root_url = "https://docs.rs/liblzma/0.4.6")]
 #![deny(missing_docs)]
 
 use std::io::{self, prelude::*};
@@ -84,6 +73,9 @@ pub fn decode_all<R: Read>(source: R) -> io::Result<Vec<u8>> {
 /// Compress from the given source as if using a [read::XzEncoder].
 ///
 /// The input data must be in the xz format.
+/// The `level` argument is typically 0-9 with 6 being a good default.
+/// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+/// [`stream::PRESET_EXTREME`] (for example, `6 | stream::PRESET_EXTREME`).
 pub fn encode_all<R: Read>(source: R, level: u32) -> io::Result<Vec<u8>> {
     let mut vec = Vec::new();
     let mut r = read::XzEncoder::new(source, level);
@@ -94,6 +86,9 @@ pub fn encode_all<R: Read>(source: R, level: u32) -> io::Result<Vec<u8>> {
 /// Compress all data from the given source as if using a [read::XzEncoder].
 ///
 /// Compressed data will be appended to `destination`.
+/// The `level` argument is typically 0-9 with 6 being a good default.
+/// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+/// [`stream::PRESET_EXTREME`] (for example, `6 | stream::PRESET_EXTREME`).
 pub fn copy_encode<R: Read, W: Write>(source: R, mut destination: W, level: u32) -> io::Result<()> {
     io::copy(&mut read::XzEncoder::new(source, level), &mut destination)?;
     Ok(())

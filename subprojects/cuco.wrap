@@ -1,5 +1,5 @@
 [wrap-git]
 url = https://github.com/NVIDIA/cuCollections.git
-revision = 8576506032f00541d4b76263278266e3c89411dc
+revision = 649db3cdb89c8cd5503ba8a23bc7fe4c2697ed5f
 depth = 1
 patch_directory = cuco

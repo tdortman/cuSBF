@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/EtienneC-K/SuperBloom.git
-revision = 53162b9d3039b67c2e3ec31d3d2b8880acfff810
+revision = 2bab3d9b10e7f555b46d65b4029429814394526a
 depth = 1
 patch_directory = superbloom-cpu
 diff_files=superbloom-cpu/ffi-wrapper.patch

@@ -4,22 +4,21 @@ use std::error;
 use std::fmt;
 use std::marker;
 use std::mem;
-use std::slice;
 
-use libc::{c_int, c_uint};
+use core::ffi::{c_int, c_uint};
 
-use {ffi, Compression};
+use crate::{ffi, Compression};
 
 /// Representation of an in-memory compression stream.
 ///
-/// An instance of `Compress` can be used to compress a stream of bz2 data.
+/// An instance of [`Compress`] can be used to compress a stream of bz2 data.
 pub struct Compress {
     inner: Stream<DirCompress>,
 }
 
 /// Representation of an in-memory decompression stream.
 ///
-/// An instance of `Decompress` can be used to inflate a stream of bz2-encoded
+/// An instance of [`Decompress`] can be used to decompress a stream of bz2-encoded
 /// data.
 pub struct Decompress {
     inner: Stream<DirDecompress>,
@@ -46,7 +45,7 @@ enum DirDecompress {}
 pub enum Action {
     /// Normal compression.
     Run = ffi::BZ_RUN as isize,
-    /// Request that the current compression block is terminate.
+    /// Flush any existing output, but do not read any more input
     Flush = ffi::BZ_FLUSH as isize,
     /// Request that the compression stream be finalized.
     Finish = ffi::BZ_FINISH as isize,
@@ -61,7 +60,7 @@ pub enum Status {
     /// The Flush action on a compression went ok.
     FlushOk,
 
-    /// THe Run action on compression went ok.
+    /// The Run action on compression went ok.
     RunOk,
 
     /// The Finish action on compression went ok.
@@ -117,42 +116,39 @@ impl Compress {
     ///
     /// Allowable values range from 0 to 250 inclusive. 0 is a special case,
     /// equivalent to using the default value of 30.
-    pub fn new(lvl: Compression, work_factor: u32) -> Compress {
+    pub fn new(lvl: Compression, work_factor: u32) -> Self {
         unsafe {
             let mut raw = Box::new(mem::zeroed());
             assert_eq!(
                 ffi::BZ2_bzCompressInit(&mut *raw, lvl.level() as c_int, 0, work_factor as c_int),
                 0
             );
-            Compress {
+            Self {
                 inner: Stream {
-                    raw: raw,
+                    raw,
                     _marker: marker::PhantomData,
                 },
             }
         }
     }
 
-    /// Compress a block of input into a block of output.
-    ///
-    /// If anything other than BZ_OK is seen, `Err` is returned. The action
-    /// given must be one of Run, Flush or Finish.
-    pub fn compress(
+    unsafe fn compress_inner(
         &mut self,
         input: &[u8],
-        output: &mut [u8],
+        output_ptr: *mut u8,
+        output_len: usize,
         action: Action,
     ) -> Result<Status, Error> {
         // apparently 0-length compression requests which don't actually make
         // any progress are returned as BZ_PARAM_ERROR, which we don't want, to
         // just translate to a success here.
-        if input.len() == 0 && action == Action::Run {
+        if input.is_empty() && action == Action::Run {
             return Ok(Status::RunOk);
         }
         self.inner.raw.next_in = input.as_ptr() as *mut _;
         self.inner.raw.avail_in = input.len().min(c_uint::MAX as usize) as c_uint;
-        self.inner.raw.next_out = output.as_mut_ptr() as *mut _;
-        self.inner.raw.avail_out = output.len().min(c_uint::MAX as usize) as c_uint;
+        self.inner.raw.next_out = output_ptr as *mut _;
+        self.inner.raw.avail_out = output_len.min(c_uint::MAX as usize) as c_uint;
         unsafe {
             match ffi::BZ2_bzCompress(&mut *self.inner.raw, action as c_int) {
                 ffi::BZ_RUN_OK => Ok(Status::RunOk),
@@ -160,9 +156,35 @@ impl Compress {
                 ffi::BZ_FINISH_OK => Ok(Status::FinishOk),
                 ffi::BZ_STREAM_END => Ok(Status::StreamEnd),
                 ffi::BZ_SEQUENCE_ERROR => Err(Error::Sequence),
-                c => panic!("unknown return status: {}", c),
+                c => panic!("unknown return status: {c}"),
             }
         }
+    }
+
+    /// Compress a block of input into a block of output.
+    ///
+    /// If anything other than [`BZ_OK`] is seen, `Err` is returned.
+    ///
+    /// The action given must be one of [`Action::Run`], [`Action::Flush`] or [`Action::Finish`].
+    ///
+    /// [`BZ_OK`]: ffi::BZ_OK
+    pub fn compress(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        action: Action,
+    ) -> Result<Status, Error> {
+        unsafe { self.compress_inner(input, output.as_mut_ptr(), output.len(), action) }
+    }
+
+    /// Same as [`Self::compress`] but accepts an uninitialised `output` buffer.
+    pub fn compress_uninit(
+        &mut self,
+        input: &[u8],
+        output: &mut [mem::MaybeUninit<u8>],
+        action: Action,
+    ) -> Result<Status, Error> {
+        unsafe { self.compress_inner(input, output.as_mut_ptr() as *mut _, output.len(), action) }
     }
 
     /// Compress a block of input into an output vector.
@@ -176,18 +198,14 @@ impl Compress {
         output: &mut Vec<u8>,
         action: Action,
     ) -> Result<Status, Error> {
-        let cap = output.capacity();
         let len = output.len();
 
         unsafe {
             let before = self.total_out();
-            let ret = {
-                let ptr = output.as_mut_ptr().offset(len as isize);
-                let out = slice::from_raw_parts_mut(ptr, cap - len);
-                self.compress(input, out, action)
-            };
+            let ret = self.compress_uninit(input, output.spare_capacity_mut(), action);
             output.set_len((self.total_out() - before) as usize + len);
-            return ret;
+
+            ret
         }
     }
 
@@ -208,26 +226,30 @@ impl Decompress {
     /// If `small` is true, then the library will use an alternative
     /// decompression algorithm which uses less memory but at the cost of
     /// decompressing more slowly (roughly speaking, half the speed, but the
-    /// maximum memory requirement drops to around 2300k). See
-    pub fn new(small: bool) -> Decompress {
+    /// maximum memory requirement drops to around 2300k).
+    pub fn new(small: bool) -> Self {
         unsafe {
             let mut raw = Box::new(mem::zeroed());
             assert_eq!(ffi::BZ2_bzDecompressInit(&mut *raw, 0, small as c_int), 0);
-            Decompress {
+            Self {
                 inner: Stream {
-                    raw: raw,
+                    raw,
                     _marker: marker::PhantomData,
                 },
             }
         }
     }
 
-    /// Decompress a block of input into a block of output.
-    pub fn decompress(&mut self, input: &[u8], output: &mut [u8]) -> Result<Status, Error> {
+    unsafe fn decompress_inner(
+        &mut self,
+        input: &[u8],
+        output_ptr: *mut u8,
+        output_len: usize,
+    ) -> Result<Status, Error> {
         self.inner.raw.next_in = input.as_ptr() as *mut _;
         self.inner.raw.avail_in = input.len().min(c_uint::MAX as usize) as c_uint;
-        self.inner.raw.next_out = output.as_mut_ptr() as *mut _;
-        self.inner.raw.avail_out = output.len().min(c_uint::MAX as usize) as c_uint;
+        self.inner.raw.next_out = output_ptr as *mut _;
+        self.inner.raw.avail_out = output_len.min(c_uint::MAX as usize) as c_uint;
         unsafe {
             match ffi::BZ2_bzDecompress(&mut *self.inner.raw) {
                 ffi::BZ_OK => Ok(Status::Ok),
@@ -237,9 +259,23 @@ impl Decompress {
                 ffi::BZ_DATA_ERROR => Err(Error::Data),
                 ffi::BZ_DATA_ERROR_MAGIC => Err(Error::DataMagic),
                 ffi::BZ_SEQUENCE_ERROR => Err(Error::Sequence),
-                c => panic!("wut: {}", c),
+                c => panic!("wut: {c}"),
             }
         }
+    }
+
+    /// Decompress a block of input into a block of output.
+    pub fn decompress(&mut self, input: &[u8], output: &mut [u8]) -> Result<Status, Error> {
+        unsafe { self.decompress_inner(input, output.as_mut_ptr(), output.len()) }
+    }
+
+    /// Same as [`Self::decompress`] but accepts an uninitialized buffer.
+    pub fn decompress_uninit(
+        &mut self,
+        input: &[u8],
+        output: &mut [mem::MaybeUninit<u8>],
+    ) -> Result<Status, Error> {
+        unsafe { self.decompress_inner(input, output.as_mut_ptr() as *mut _, output.len()) }
     }
 
     /// Decompress a block of input into an output vector.
@@ -248,18 +284,14 @@ impl Decompress {
     /// its current length up to its capacity. The length of the vector will be
     /// adjusted appropriately.
     pub fn decompress_vec(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<Status, Error> {
-        let cap = output.capacity();
         let len = output.len();
 
         unsafe {
             let before = self.total_out();
-            let ret = {
-                let ptr = output.as_mut_ptr().offset(len as isize);
-                let out = slice::from_raw_parts_mut(ptr, cap - len);
-                self.decompress(input, out)
-            };
+            let ret = self.decompress_uninit(input, output.spare_capacity_mut());
             output.set_len((self.total_out() - before) as usize + len);
-            return ret;
+
+            ret
         }
     }
 
@@ -289,18 +321,18 @@ impl error::Error for Error {}
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let description = match self {
-            Error::Sequence => "bzip2: sequence of operations invalid",
-            Error::Data => "bzip2: invalid data",
-            Error::DataMagic => "bzip2: bz2 header missing",
-            Error::Param => "bzip2: invalid parameters",
+            Self::Sequence => "bzip2: sequence of operations invalid",
+            Self::Data => "bzip2: invalid data",
+            Self::DataMagic => "bzip2: bz2 header missing",
+            Self::Param => "bzip2: invalid parameters",
         };
         f.write_str(description)
     }
 }
 
 impl From<Error> for std::io::Error {
-    fn from(data: Error) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::Other, data)
+    fn from(data: Error) -> Self {
+        Self::other(data)
     }
 }
 

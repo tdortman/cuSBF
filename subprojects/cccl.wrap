@@ -1,0 +1,5 @@
+[wrap-git]
+url = https://github.com/NVIDIA/cccl.git
+revision = 479864a0177e71f4faed239a20df0635f5d9615a
+depth = 1
+patch_directory = cccl

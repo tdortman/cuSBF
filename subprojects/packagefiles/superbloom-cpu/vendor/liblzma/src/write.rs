@@ -5,11 +5,6 @@ mod auto_finish;
 use std::io;
 use std::io::prelude::*;
 
-#[cfg(feature = "tokio")]
-use futures::Poll;
-#[cfg(feature = "tokio")]
-use tokio_io::{try_nb, AsyncRead, AsyncWrite};
-
 #[cfg(feature = "parallel")]
 use crate::stream::MtStreamBuilder;
 use crate::stream::{Action, Check, Status, Stream};
@@ -38,6 +33,10 @@ pub struct XzDecoder<W: Write> {
 impl<W: Write> XzEncoder<W> {
     /// Create a new compression stream which will compress at the given level
     /// to write compress output to the give output stream.
+    ///
+    /// The `level` argument here is typically 0-9 with 6 being a good default.
+    /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+    /// [`crate::stream::PRESET_EXTREME`] (for example, `6 | crate::stream::PRESET_EXTREME`).
     #[inline]
     pub fn new(obj: W, level: u32) -> XzEncoder<W> {
         let stream = Stream::new_easy_encoder(level, Check::Crc64).unwrap();
@@ -45,6 +44,10 @@ impl<W: Write> XzEncoder<W> {
     }
     /// Create a new parallel compression stream which will compress at the given level
     /// to write compress output to the give output stream.
+    ///
+    /// The `level` argument here is typically 0-9 with 6 being a good default.
+    /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
+    /// [`crate::stream::PRESET_EXTREME`] (for example, `6 | crate::stream::PRESET_EXTREME`).
     #[cfg(feature = "parallel")]
     pub fn new_parallel(obj: W, level: u32) -> XzEncoder<W> {
         let stream = MtStreamBuilder::new()
@@ -83,10 +86,8 @@ impl<W: Write> XzEncoder<W> {
     }
 
     fn dump(&mut self) -> io::Result<()> {
-        while !self.buf.is_empty() {
-            let n = self.obj.as_mut().unwrap().write(&self.buf)?;
-            self.buf.drain(..n);
-        }
+        self.obj.as_mut().unwrap().write_all(&self.buf)?;
+        self.buf.clear();
         Ok(())
     }
 
@@ -184,23 +185,12 @@ impl<W: Write> Write for XzEncoder<W> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<W: AsyncWrite> AsyncWrite for XzEncoder<W> {
-    fn shutdown(&mut self) -> Poll<(), io::Error> {
-        try_nb!(self.try_finish());
-        self.get_mut().shutdown()
-    }
-}
-
 impl<W: Read + Write> Read for XzEncoder<W> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.get_mut().read(buf)
     }
 }
-
-#[cfg(feature = "tokio")]
-impl<W: AsyncRead + AsyncWrite> AsyncRead for XzEncoder<W> {}
 
 impl<W: Write> Drop for XzEncoder<W> {
     #[inline]
@@ -270,10 +260,8 @@ impl<W: Write> XzDecoder<W> {
     }
 
     fn dump(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            self.obj.as_mut().unwrap().write_all(&self.buf)?;
-            self.buf.clear();
-        }
+        self.obj.as_mut().unwrap().write_all(&self.buf)?;
+        self.buf.clear();
         Ok(())
     }
 
@@ -311,9 +299,18 @@ impl<W: Write> XzDecoder<W> {
         self.dump()
     }
 
-    /// Unwrap the underlying writer, finishing the compression stream.
+    /// Consumes this decoder, finishing the decompression stream.
+    ///
+    /// This will finish the underlying data stream and then return the contained
+    /// writer if the finish succeeded.
+    ///
+    /// Note that this function may not be suitable to call in a situation where
+    /// the underlying stream is an asynchronous I/O stream. To finish a stream
+    /// the `try_finish` (or `shutdown`) method should be used instead. To
+    /// re-acquire ownership of a stream it is safe to call this method after
+    /// `try_finish` or `shutdown` has returned `Ok`.
     #[inline]
-    pub fn finish(&mut self) -> io::Result<W> {
+    pub fn finish(mut self) -> io::Result<W> {
         self.try_finish()?;
         Ok(self.obj.take().unwrap())
     }
@@ -366,23 +363,12 @@ impl<W: Write> Write for XzDecoder<W> {
     }
 }
 
-#[cfg(feature = "tokio")]
-impl<W: AsyncWrite> AsyncWrite for XzDecoder<W> {
-    fn shutdown(&mut self) -> Poll<(), io::Error> {
-        try_nb!(self.try_finish());
-        self.get_mut().shutdown()
-    }
-}
-
 impl<W: Read + Write> Read for XzDecoder<W> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.get_mut().read(buf)
     }
 }
-
-#[cfg(feature = "tokio")]
-impl<W: AsyncRead + AsyncWrite> AsyncRead for XzDecoder<W> {}
 
 impl<W: Write> Drop for XzDecoder<W> {
     #[inline]
@@ -396,7 +382,7 @@ impl<W: Write> Drop for XzDecoder<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::LzmaOptions;
+    use crate::stream::{LzmaOptions, PRESET_EXTREME};
     use quickcheck::quickcheck;
     use std::iter::repeat;
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -422,6 +408,16 @@ mod tests {
         c.write(b"").unwrap();
         let data = c.finish().unwrap().finish().unwrap();
         assert_eq!(&data[..], b"");
+    }
+
+    #[test]
+    fn extreme_preset_round_trip() {
+        let d = XzDecoder::new(Vec::new());
+        let mut c = XzEncoder::new(d, 6 | PRESET_EXTREME);
+        let input = vec![11u8; 128 * 1024 + 1];
+        c.write_all(&input).unwrap();
+        let data = c.finish().unwrap().finish().unwrap();
+        assert_eq!(data, input);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 project(
     'cuSBF',
-    ['cuda', 'cpp'],
+    ['cuda', 'cpp', 'c'],
     version: '0.4.0',
     meson_version: '>= 1.3.0',
     default_options: [
@@ -23,11 +23,13 @@ cuda_args = [
     '--generate-line-info',
 ] + cuda_arch_args
 
+cccl_dep = subproject('cccl').get_variable('cccl_dep')
 zlib_dep = subproject('zlib').get_variable('zlib_dep')
+libdeflate_dep = subproject('libdeflate').get_variable('libdeflate_dep')
 
 cusbf_dep = declare_dependency(
     include_directories: include_directories('include'),
-    dependencies: [zlib_dep],
+    dependencies: [cccl_dep, zlib_dep, libdeflate_dep],
 )
 
 build_examples = (
@@ -45,7 +47,7 @@ build_tests = (
 )
 
 if build_benchmarks or build_examples
-    cli11_dep = subproject('cli11').get_variable('CLI11_dep')
+    cli11_dep = subproject('cli11').get_variable('cli11_dep')
 endif
 
 if build_examples

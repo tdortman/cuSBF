@@ -11,8 +11,9 @@
 
 [package]
 edition = "2021"
+rust-version = "1.60"
 name = "liblzma-sys"
-version = "0.3.13"
+version = "0.4.6"
 authors = [
     "Alex Crichton <alex@alexcrichton.com>",
     "Portable-Network-Archive Developers",
@@ -46,6 +47,19 @@ categories = ["external-ffi-bindings"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/portable-network-archive/liblzma-rs"
 
+[features]
+bindgen = []
+default = ["bindgen"]
+fat-lto = []
+parallel = []
+static = []
+thin-lto = []
+uncheck_liblzma_version = []
+wasm = [
+    "static",
+    "bindgen",
+]
+
 [lib]
 name = "liblzma_sys"
 path = "src/lib.rs"
@@ -59,15 +73,3 @@ features = ["parallel"]
 
 [build-dependencies.pkg-config]
 version = "0.3.18"
-
-[features]
-bindgen = []
-default = ["bindgen"]
-fat-lto = []
-parallel = []
-static = []
-thin-lto = []
-wasm = [
-    "static",
-    "bindgen",
-]
