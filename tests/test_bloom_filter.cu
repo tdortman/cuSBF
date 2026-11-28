@@ -1050,4 +1050,62 @@ TEST(FilterTest, Wide128BitKmerDnaAndProteinRecallAndFpr) {
             0.005
         );
     }
+
+    // 4. 128-bit s-mers: DNA k=51 s=43 (std & canonical with heavy spilling), DNA k=64 s=56 & s=64,
+    //    and Protein k=20 s=15 (75-bit s-mer).
+    {
+        // Repeated motif guarantees primary shard saturation and exercises spill-chain s-mer hashes.
+        const std::string motif = make_random_dna(20, 910);
+        std::string seq = make_random_dna(4'000, 911) + "N";
+        for (int r = 0; r < 60; ++r) {
+            seq += motif + make_random_dna(40, 920 + r);
+        }
+        const std::string rc_seq = reverse_complement_ascii(seq);
+        const std::string neg = make_random_dna(16'000, 999);
+
+        using Dna51S43 = cusbf::Config<51, 43, 18, 2>;
+        using Canon51S43 = cusbf::CanonicalConfig<51, 43, 18, 2>;
+        using Dna64S56 = cusbf::Config<64, 56, 18, 2>;
+        using Canon64S64 = cusbf::CanonicalConfig<64, 64, 18, 4>;
+
+        auto check_dna = [&]<typename Cfg>(const char* label) {
+            cusbf::filter<Cfg> f(1ULL << 19);
+            ASSERT_TRUE(f.insert_sequence(seq).has_value()) << label;
+            const std::string& qseq = Cfg::canonical ? rc_seq : seq;
+            const auto hits = f.contains_sequence(qseq);
+            ASSERT_TRUE(hits.has_value()) << label;
+            for (size_t i = 0; i + Cfg::k <= qseq.size(); ++i) {
+                const bool valid = qseq.substr(i, Cfg::k).find('N') == std::string::npos;
+                EXPECT_EQ((*hits)[i], valid ? 1u : 0u) << label << " mismatch at " << i;
+            }
+            EXPECT_LT(
+                static_cast<double>(*f.count_contains_sequence(neg)) /
+                    static_cast<double>(neg.size() - Cfg::k + 1),
+                0.005
+            ) << label;
+        };
+
+        check_dna.template operator()<Dna51S43>("DNA k=51 s=43");
+        check_dna.template operator()<Canon51S43>("Canon DNA k=51 s=43");
+        check_dna.template operator()<Dna64S56>("DNA k=64 s=56");
+        check_dna.template operator()<Canon64S64>("Canon DNA k=64 s=64");
+
+        using Protein20S15 = cusbf::Config<20, 15, 8, 2, 256, cusbf::ProteinAlphabet>;
+        const std::string pseq =
+            make_random_protein(5'000, 912) + "*" + make_random_protein(3'000, 913);
+        const std::string pneg = make_random_protein(15'000, 914);
+        cusbf::filter<Protein20S15> fp(1ULL << 19);
+        ASSERT_TRUE(fp.insert_sequence(pseq).has_value());
+        const auto phits = fp.contains_sequence(pseq);
+        ASSERT_TRUE(phits.has_value());
+        for (size_t i = 0; i + Protein20S15::k <= pseq.size(); ++i) {
+            const bool valid = pseq.substr(i, Protein20S15::k).find('*') == std::string::npos;
+            EXPECT_EQ((*phits)[i], valid ? 1u : 0u) << "Protein k=20 s=15 mismatch at " << i;
+        }
+        EXPECT_LT(
+            static_cast<double>(*fp.count_contains_sequence(pneg)) /
+                static_cast<double>(pneg.size() - Protein20S15::k + 1),
+            0.005
+        );
+    }
 }

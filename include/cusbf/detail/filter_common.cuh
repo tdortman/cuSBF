@@ -145,6 +145,17 @@ struct PackedKmer128 {
         return {(hi << shift) | (lo >> (64u - shift)), lo << shift};
     }
 
+    [[nodiscard]] __host__ __device__ __forceinline__ constexpr PackedKmer128
+    shr(uint32_t shift) const noexcept {
+        if (shift == 0u) {
+            return *this;
+        }
+        if (shift >= 64u) {
+            return {0ULL, hi >> (shift - 64u)};
+        }
+        return {hi >> shift, (lo >> shift) | (hi << (64u - shift))};
+    }
+
     [[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
     extract_u64(uint32_t shift_right, uint64_t mask) const noexcept {
         if (shift_right == 0u) {
@@ -157,10 +168,18 @@ struct PackedKmer128 {
     }
 };
 
+/// @brief Packed symbol-window storage: @c uint64_t when <= 64 bits, @c PackedKmer128 up to 128 bits.
+template <typename Config, uint64_t Width>
+using packed_window_t =
+    cuda::std::conditional_t<(Width * Config::symbolBits <= 64), uint64_t, PackedKmer128>;
+
 /// @brief Packed k-mer storage type: @c uint64_t when <= 64 bits, @c PackedKmer128 up to 128 bits.
 template <typename Config>
-using packed_kmer_t =
-    cuda::std::conditional_t<(Config::k * Config::symbolBits <= 64), uint64_t, PackedKmer128>;
+using packed_kmer_t = packed_window_t<Config, Config::k>;
+
+/// @brief Packed s-mer storage type: @c uint64_t when <= 64 bits, @c PackedKmer128 up to 128 bits.
+template <typename Config>
+using packed_smer_t = packed_window_t<Config, Config::s>;
 
 /// @brief Masks a 128-bit packed k-mer down to its low @p total_bits bits.
 template <uint32_t TotalBits>
@@ -194,14 +213,20 @@ extractPackedSubwindow(uint64_t packed_kmer, uint64_t start) {
            packedWindowMask<Config, WindowLength>();
 }
 
-/// @brief Extracts an @c m-mer, @c s-mer, or anchor subwindow (<= 64 bits) from a 128-bit k-mer.
+/// @brief Extracts an @c m-mer, @c s-mer, or anchor subwindow (<= 128 bits) from a 128-bit k-mer.
 template <typename Config, uint64_t WindowLength, uint64_t K>
-[[nodiscard]] __host__ __device__ __forceinline__ constexpr uint64_t
+[[nodiscard]] __host__ __device__ __forceinline__ constexpr packed_window_t<Config, WindowLength>
 extractPackedSubwindow(PackedKmer128 packed_kmer, uint64_t start) {
     static_assert(WindowLength <= K, "WindowLength must not exceed K");
-    static_assert(WindowLength * Config::symbolBits <= 64, "Extracted subwindow must fit in 64b");
+    static_assert(WindowLength * Config::symbolBits <= 128, "Extracted subwindow must fit in 128b");
     const uint32_t shift = static_cast<uint32_t>(Config::symbolBits * (K - (start + WindowLength)));
-    return packed_kmer.extract_u64(shift, packedWindowMask<Config, WindowLength>());
+    if constexpr (WindowLength * Config::symbolBits <= 64) {
+        return packed_kmer.extract_u64(shift, packedWindowMask<Config, WindowLength>());
+    } else {
+        return mask_packed_kmer128<static_cast<uint32_t>(WindowLength * Config::symbolBits)>(
+            packed_kmer.shr(shift)
+        );
+    }
 }
 
 /// @brief Low 64 bits of a 64-bit or 128-bit packed k-mer.

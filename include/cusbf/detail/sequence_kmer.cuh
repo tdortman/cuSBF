@@ -144,6 +144,19 @@ packed_kmer_anchor_offset(packed_kmer_t<Config> packed_kmer) {
     }
 }
 
+/// @brief Hashes a packed 64-bit s-mer with high-half folding before multiplicative mixing.
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+smer_hash64(uint64_t packed_smer) noexcept {
+    return hash64(packed_smer ^ (packed_smer >> 32));
+}
+
+/// @brief Hashes a packed 128-bit s-mer so every bit of both halves affects all hash bits.
+[[nodiscard]] __host__ __device__ __forceinline__ uint64_t
+smer_hash64(PackedKmer128 packed_smer) noexcept {
+    const uint64_t mixed = packed_smer.lo ^ hash64(packed_smer.hi ^ 0x94D049BB133111EBULL);
+    return hash64(mixed ^ (mixed >> 32));
+}
+
 /**
  * @brief Bloom hash for the s-mer at @p start within a packed k-mer.
  *
@@ -154,11 +167,12 @@ packed_kmer_anchor_offset(packed_kmer_t<Config> packed_kmer) {
 template <typename Config>
 [[nodiscard]] __device__ __forceinline__ uint64_t
 packed_kmer_smer_hash(packed_kmer_t<Config> packed_kmer, uint64_t start) {
-    uint64_t packed_smer = extractPackedSubwindow<Config, Config::s, Config::k>(packed_kmer, start);
+    packed_smer_t<Config> packed_smer =
+        extractPackedSubwindow<Config, Config::s, Config::k>(packed_kmer, start);
     if constexpr (Config::canonical) {
         packed_smer = canonical_dna<Config::s>(packed_smer);
     }
-    return hash64(packed_smer ^ (packed_smer >> 32));
+    return smer_hash64(packed_smer);
 }
 
 /// @brief Key of the s-mer at @p start within a packed k-mer (@ref filter_block::smerKey).
@@ -727,7 +741,7 @@ __device__ __forceinline__ void consecutive_kmer_smer_keys(
     constexpr uint32_t total_words = Window::total_words;
     static_assert(span <= 65, "Warp tail s-mers must fit in at most two warp passes");
 
-    auto extract_local_smer = [&](uint32_t i) -> uint64_t {
+    auto extract_local_smer = [&](uint32_t i) -> packed_smer_t<Config> {
         if constexpr (span > 1) {
             if (i < span) {
                 return extractPackedSubwindow<Config, Config::s, Config::k>(kmers[0], i);
@@ -740,22 +754,24 @@ __device__ __forceinline__ void consecutive_kmer_smer_keys(
         }
     };
 
-    uint64_t rc_smer = 0;
+    packed_smer_t<Config> rc_smer{};
     if constexpr (Config::canonical) {
         rc_smer = reverse_complement_dna<Config::s>(extract_local_smer(0));
     }
 
     auto compute_local = [&](uint32_t i) -> smer_key_t {
-        uint64_t smer = extract_local_smer(i);
+        packed_smer_t<Config> smer = extract_local_smer(i);
         if constexpr (Config::canonical) {
             if (i > 0u) {
-                rc_smer = slide_reverse_complement_dna<Config::s>(rc_smer, smer);
+                rc_smer = slide_reverse_complement_dna<Config::s>(
+                    rc_smer, packed_kmer_low_u64(smer)
+                );
             }
             if (rc_smer < smer) {
                 smer = rc_smer;
             }
         }
-        return filter_block<Config>::smerKey(hash64(smer ^ (smer >> 32)));
+        return filter_block<Config>::smerKey(smer_hash64(smer));
     };
 
     _Pragma("unroll")

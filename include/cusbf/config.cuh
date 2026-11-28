@@ -111,8 +111,8 @@ class filter;
  * separate configurations produce completely independent Filter types with
  * zero run-time overhead.
  *
- * @tparam K_             k-mer length (1-32).
- * @tparam S_             s-mer width used as the Bloom hash seed (1-k).
+ * @tparam K_             k-mer length (k * symbolBits <= 128: up to 64 DNA, 25 protein).
+ * @tparam S_             s-mer width used as the Bloom hash seed (1-k, s * symbolBits <= 128).
  * @tparam M_             width of the m-mer that selects a k-mer's shard (1-k).
  * @tparam HashCount_     number of independent Bloom hash functions (1, 2, 4, 8, 12, or 16;
  *                        defaults to 2 when findere is active with @c K_ - S_ >= 3, else 4).
@@ -205,7 +205,7 @@ struct Config {
     );
     static_assert(k * symbolBits <= 128, "k-mer must fit in 128 bits");
     static_assert(m * symbolBits <= 64, "m-mer must fit in one packed uint64_t");
-    static_assert(s * symbolBits <= 64, "s-mer must fit in one packed uint64_t");
+    static_assert(s * symbolBits <= 128, "s-mer must fit in 128 bits");
     static_assert(spillM * symbolBits <= 64, "spillM-mer must fit in one packed uint64_t");
     static_assert(
         !canonical || std::same_as<Alphabet, DnaAlphabet>,
