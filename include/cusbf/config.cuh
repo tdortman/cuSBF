@@ -26,8 +26,20 @@ namespace detail {
  *
  * @param base Shortest anchor, long enough that its values rarely repeat within a k-mer.
  */
-[[nodiscard]] constexpr uint64_t mod_anchor_width(uint64_t k, uint64_t width, uint64_t base) {
-    return width < base ? width : base + (width - base) % (k - width + 1);
+[[nodiscard]] constexpr uint64_t
+mod_anchor_width(uint64_t k, uint64_t width, uint64_t base, bool canonical = false) {
+    if (width < base) {
+        return width;
+    }
+    const uint64_t span = k - width + 1;
+    // In non-canonical mode, when width - base < span the strict modular formula would
+    // degrade to a plain minimizer (anchorWidth == width); keeping anchorWidth == base
+    // yields at most one wrap (k - base + 1 < 2 * span) with longer minimizer runs.
+    // Canonical mode requires (k - anchorWidth + 1) % span == 0 for strand-invariant wrapping.
+    if (!canonical && (width - base) < span) {
+        return base;
+    }
+    return base + (width - base) % span;
 }
 
 }  // namespace detail
@@ -167,7 +179,7 @@ struct Config {
     /// Shortest anchor of @ref detail::mod_anchor_width.
     static constexpr uint64_t anchorBase = (7 + symbolBits) / symbolBits;
     /// Width of the anchor that picks a k-mer's m-mer.
-    static constexpr uint64_t anchorWidth = detail::mod_anchor_width(k, m, anchorBase);
+    static constexpr uint64_t anchorWidth = detail::mod_anchor_width(k, m, anchorBase, canonical);
     /// Anchors per k-mer window.
     static constexpr uint64_t anchorSpan = k - anchorWidth + 1;
     /// S-mers hashed per k-mer (findere).

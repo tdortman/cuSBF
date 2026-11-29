@@ -97,8 +97,9 @@ class filter_ref {
      * Bit-identical to @c detail::hash64(minimizer_hash64(packed_mmer)) because 64-bit
      * multiplication modulo 2^64 is associative: @c (x * K) * K == x * (K * K).
      */
-    [[nodiscard]] __host__ __device__ static uint64_t
-    packed_mmer_shard_hash(uint64_t packed_mmer) noexcept {
+    [[nodiscard]] __host__ __device__ static uint64_t packed_mmer_shard_hash(
+        uint64_t packed_mmer
+    ) noexcept {
         if constexpr (Config::canonical) {
             packed_mmer = detail::canonical_dna<Config::m>(packed_mmer);
         }
@@ -106,6 +107,15 @@ class filter_ref {
         constexpr uint64_t kMulSq = kMul * kMul;
         const uint64_t h = packed_mmer * kMulSq;
         return h ^ (h >> 33);
+    }
+
+    /// @brief Directly maps an already-canonicalized packed m-mer to its shard index.
+    [[nodiscard]] __host__ __device__ static uint64_t
+    canonical_mmer_shard_index(uint64_t canonical_mmer, uint64_t num_blocks) noexcept {
+        constexpr uint64_t kMul = 0x9E3779B97F4A7C15ULL;
+        constexpr uint64_t kMulSq = kMul * kMul;
+        const uint64_t h = canonical_mmer * kMulSq;
+        return detail::fast_range(h ^ (h >> 33), num_blocks);
     }
 
     /**
@@ -144,16 +154,21 @@ class filter_ref {
             const bool is_fwd = packed_kmer < rc;
             const auto canon_k = is_fwd ? packed_kmer : rc;
             const uint32_t canon_ao =
-                is_fwd ? anchor_offset : (static_cast<uint32_t>(Config::anchorSpan) - 1u - anchor_offset);
+                is_fwd ? anchor_offset
+                       : (static_cast<uint32_t>(Config::anchorSpan) - 1u - anchor_offset);
             if constexpr (Config::spillLevels == 2) {
                 if (level == 1) {
                     const uint32_t off =
                         detail::sampled_window_offset<Config, Config::spillM>(canon_ao);
                     const uint64_t win = detail::canonical_dna<Config::spillM>(
-                        detail::extractPackedSubwindow<Config, Config::spillM, Config::k>(canon_k, off)
+                        detail::extractPackedSubwindow<Config, Config::spillM, Config::k>(
+                            canon_k, off
+                        )
                     );
                     const uint64_t key = detail::minimizer_hash64(win);
-                    return detail::fast_range(detail::hash64(key ^ 0xD6E8FEB86659FD93ULL), num_blocks);
+                    return detail::fast_range(
+                        detail::hash64(key ^ 0xD6E8FEB86659FD93ULL), num_blocks
+                    );
                 }
             }
             return detail::fast_range(
@@ -166,7 +181,9 @@ class filter_ref {
                     const uint64_t key = detail::sampled_window_hash<Config, Config::spillM>(
                         packed_kmer, anchor_offset
                     );
-                    return detail::fast_range(detail::hash64(key ^ 0xD6E8FEB86659FD93ULL), num_blocks);
+                    return detail::fast_range(
+                        detail::hash64(key ^ 0xD6E8FEB86659FD93ULL), num_blocks
+                    );
                 }
             }
             return detail::fast_range(
@@ -189,7 +206,11 @@ class filter_ref {
         const uint64_t* shard_words
     ) {
         bool present = true;
+#if __CUDA_ARCH__ == 900
+        _Pragma("unroll 1")
+#else
         _Pragma("unroll")
+#endif
         for (uint64_t smer_offset = 0; smer_offset < Config::findereSpan; ++smer_offset) {
             if (!present) {
                 break;

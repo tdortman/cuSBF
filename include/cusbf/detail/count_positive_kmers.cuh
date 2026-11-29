@@ -31,7 +31,8 @@ namespace cusbf::detail {
     return (p & 0xFFFFu) + (p >> 16);
 }
 
-/// @brief Per-record kernel (one thread per record): sums @c hits[hit_offset ..] using 4-byte loads.
+/// @brief Per-record kernel (one thread per record): sums @c hits[hit_offset ..] using 4-byte
+/// loads.
 template <typename Config>
 __global__ void count_positive_kmers_per_record_kernel(
     const uint8_t* hits,
@@ -214,7 +215,10 @@ template <typename Config>
         const uint32_t grid_size = static_cast<uint32_t>(record_count * blocks_per_record);
         count_positive_kmers_long_records_kernel<Config>
             <<<grid_size, block_size, 0, stream.get()>>>(
-                hits.data(), records.data(), positive_kmers_out.data(), record_count,
+                hits.data(),
+                records.data(),
+                positive_kmers_out.data(),
+                record_count,
                 blocks_per_record
             );
         CUSBF_CUDA_TRY(cudaGetLastError());

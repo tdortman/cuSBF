@@ -49,32 +49,36 @@ inline constexpr uint32_t kAnchorPositionMask = 2047;
  *  - canonical: ranks @c min(a, rc(a)) and prefers symmetric @c AT-GC-AT 4-mers
  */
 template <typename Config>
-[[nodiscard]] __device__ __forceinline__ uint32_t
-anchor_rank_key(uint64_t packed_anchor) {
+[[nodiscard]] __device__ __forceinline__ uint32_t anchor_rank_key(uint64_t packed_anchor) {
     uint64_t key = packed_anchor;
     if constexpr (Config::canonical) {
         key = canonical_dna<Config::anchorWidth>(packed_anchor);
     }
     const uint32_t folded = static_cast<uint32_t>(key) ^ static_cast<uint32_t>(key >> 32);
     const uint32_t h = (folded ^ 0x85EBCA6Bu) * 0x9E3779B1u;
-    if constexpr (std::same_as<typename Config::Alphabet, DnaAlphabet> &&
-                  Config::anchorWidth == 4) {
-        if constexpr (Config::canonical) {
-            // Symmetric AT-GC-AT tiering: (b & 1) is 1 iff C/G and is invariant under rc (b ^ 2).
-            const uint32_t b0 = (folded >> 6) & 1u;
-            const uint32_t b1 = (folded >> 4) & 1u;
-            const uint32_t b2 = (folded >> 2) & 1u;
-            const uint32_t b3 = folded & 1u;
-            const uint32_t sym = (b0 << 3) | ((1u - b1) << 2) | ((1u - b2) << 1) | b3;
-            return (sym << 27) | (h & 0x07FFF800u);
-        } else {
-            // DnaAlphabet: A=0(00), C=1(01), T=2(10), G=3(11). XOR 0x55 maps C -> 00;
-            // not_c == 0x15 iff base 0 is C and bases 1..3 are non-C (zero overlap at period 1..3).
-            const uint32_t xc = folded ^ 0x55u;
-            const uint32_t not_c = (xc | (xc >> 1)) & 0x55u;
-            const uint32_t tier = (not_c != 0x15u) ? 0x80000000u : 0u;
-            return tier | (h & 0x7FFFF800u);
-        }
+    if constexpr (
+        std::same_as<typename Config::Alphabet, DnaAlphabet> && Config::anchorWidth == 4 &&
+        Config::canonical
+    ) {
+        // Symmetric AT-GC-AT tiering: even bits of folded are 1 iff C/G (invariant under rc).
+        // XOR 0x14 flips the middle two bases so [AT][CG][CG][AT] maps to tier 0, preserving
+        // lexicographic order over (b0, !b1, !b2, b3) in 2 ops instead of per-bit extraction.
+        const uint32_t sym = (folded ^ 0x14u) & 0x55u;
+        return (sym << 25) | ((h >> 2) & 0x01FFF800u);
+    } else if constexpr (
+        std::same_as<typename Config::Alphabet, DnaAlphabet> && !Config::canonical &&
+        Config::anchorWidth >= 4 && Config::anchorWidth <= 8
+    ) {
+        // DnaAlphabet: A=0(00), C=1(01), T=2(10), G=3(11). XOR 0x55.. maps C -> 00;
+        // not_c == want iff base 0 is C and bases 1..(r-1) are non-C (zero overlap at
+        // period 1..r-1).
+        constexpr uint32_t mask55 =
+            0x55555555u >> (32u - 2u * static_cast<uint32_t>(Config::anchorWidth));
+        constexpr uint32_t want = mask55 >> 2;
+        const uint32_t xc = folded ^ mask55;
+        const uint32_t not_c = (xc | (xc >> 1)) & mask55;
+        const uint32_t tier = (not_c != want) ? 0x80000000u : 0u;
+        return tier | (h & 0x7FFFF800u);
     } else {
         return h & ~kAnchorPositionMask;
     }
@@ -88,8 +92,7 @@ anchor_rank(uint64_t packed_anchor, uint32_t position) {
 
 /// @brief Offset of the @p Width -mer selected by @p anchor_offset (fast branchless modulo).
 template <typename Config, uint64_t Width>
-[[nodiscard]] __device__ __forceinline__ uint32_t
-sampled_window_offset(uint32_t anchor_offset) {
+[[nodiscard]] __device__ __forceinline__ uint32_t sampled_window_offset(uint32_t anchor_offset) {
     constexpr uint32_t span = static_cast<uint32_t>(Config::k - Width + 1);
     if constexpr (Config::anchorSpan <= span) {
         return anchor_offset;
@@ -136,7 +139,8 @@ packed_kmer_anchor_offset(packed_kmer_t<Config> packed_kmer) {
             smallest = min(
                 smallest,
                 anchor_rank<Config>(
-                    extractPackedSubwindow<Config, Config::anchorWidth, Config::k>(packed_kmer, p), p
+                    extractPackedSubwindow<Config, Config::anchorWidth, Config::k>(packed_kmer, p),
+                    p
                 )
             );
         }
@@ -155,6 +159,40 @@ smer_hash64(uint64_t packed_smer) noexcept {
 smer_hash64(PackedKmer128 packed_smer) noexcept {
     const uint64_t mixed = packed_smer.lo ^ hash64(packed_smer.hi ^ 0x94D049BB133111EBULL);
     return hash64(mixed ^ (mixed >> 32));
+}
+
+/// @brief Extracts canonical subwindow of width @c W at @p off using precomputed @p rc_kmer.
+template <typename Config, uint64_t W>
+[[nodiscard]] __device__ __forceinline__ packed_window_t<Config, W>
+extract_canonical_subwindow_from_rc(
+    packed_kmer_t<Config> kmer,
+    packed_kmer_t<Config> rc_kmer,
+    uint32_t off
+) noexcept {
+    const auto fwd = extractPackedSubwindow<Config, W, Config::k>(kmer, off);
+    if constexpr (Config::canonical) {
+        if constexpr (std::same_as<packed_kmer_t<Config>, uint64_t>) {
+            const uint64_t rev =
+                (rc_kmer >> (off * Config::symbolBits)) & packedWindowMask<Config, W>();
+            return fwd < rev ? fwd : rev;
+        } else {
+            return canonical_dna<W>(fwd);
+        }
+    } else {
+        return fwd;
+    }
+}
+
+/// @brief Bloom hash for the s-mer at @p start within a packed k-mer, reusing @p rc_kmer.
+template <typename Config>
+[[nodiscard]] __device__ __forceinline__ uint64_t packed_kmer_smer_hash_from_rc(
+    packed_kmer_t<Config> packed_kmer,
+    packed_kmer_t<Config> rc_kmer,
+    uint32_t start
+) {
+    return smer_hash64(
+        extract_canonical_subwindow_from_rc<Config, Config::s>(packed_kmer, rc_kmer, start)
+    );
 }
 
 /**
@@ -200,8 +238,7 @@ load_shard_words4(const filter_block<Config>* shards, uint64_t shard_index, uint
 }
 
 /// @brief Coherently loads four 64-bit words of a mutable shard (for inserts).
-__device__ __forceinline__ void
-load_shard_words4_coherent(const uint64_t* words, uint64_t* w) {
+__device__ __forceinline__ void load_shard_words4_coherent(const uint64_t* words, uint64_t* w) {
 #if __CUDA_ARCH__ >= 1000
     load256BitGlobal(words, w[0], w[1], w[2], w[3]);
 #else
@@ -289,8 +326,9 @@ pack_consecutive_kmers_from_tile(const uint32_t* cells, uint64_t start, uint64_t
 
 /// @brief Packs @c K encoded symbols from a shared-memory tile starting at @p start.
 template <typename Config, uint64_t K>
-__device__ __forceinline__ cuda::std::conditional_t<(K * Config::symbolBits <= 64), uint64_t, PackedKmer128>
-pack_kmer_from_tile(const uint8_t* tile, uint64_t start) {
+__device__ __forceinline__
+    cuda::std::conditional_t<(K * Config::symbolBits <= 64), uint64_t, PackedKmer128>
+    pack_kmer_from_tile(const uint8_t* tile, uint64_t start) {
     if constexpr (K * Config::symbolBits <= 64) {
         uint64_t packed = 0;
         _Pragma("unroll")
@@ -342,8 +380,11 @@ template <typename Config>
  * @p tile must be four-byte aligned and hold @ref symbol_tile_bytes.
  */
 template <typename Config, uint32_t Count>
-__device__ __forceinline__ void
-pack_consecutive_kmers_from_tile(const uint8_t* tile, uint64_t start, packed_kmer_t<Config>* kmers) {
+__device__ __forceinline__ void pack_consecutive_kmers_from_tile(
+    const uint8_t* tile,
+    uint64_t start,
+    packed_kmer_t<Config>* kmers
+) {
     constexpr bool word_pack =
         (Config::k * Config::symbolBits <= 64) && Config::symbolBits == 2 && Config::k < 32;
     if constexpr (word_pack) {
@@ -389,15 +430,14 @@ pack_consecutive_kmers_from_tile(const uint8_t* tile, uint64_t start, packed_kme
 template <typename Config, uint32_t Count>
 struct BlockAnchorRanks {
     static constexpr uint32_t threadRanks = (Config::anchorSpan + Count + 2) / 4 * 4;
-    static constexpr bool useGroupMin =
-        (Count == 4) && (Config::anchorSpan >= 8) && (Config::anchorSpan % 4 == 0) &&
-        (Config::anchorSpan <= 96);
+    static constexpr bool useGroupMin = (Count == 4) && (Config::anchorSpan >= 8) &&
+                                        (Config::anchorSpan % 4 == 0) && (Config::anchorSpan <= 96);
     static constexpr uint32_t numGroups = useGroupMin ? (Config::anchorSpan / 4) : 0;
     static constexpr uint32_t numSlots = Config::cudaBlockSize + (useGroupMin ? numGroups : 0);
 
     union Storage {
         uint4 vectors[useGroupMin ? 1u : (Config::cudaBlockSize + threadRanks / 4 - 1)];
-        // data[0..2]: anchor ranks 0..2 of slot t; data[3]: min of all 4 anchors of slot t.
+        // data[0..2]: prefix-mins of anchors 0..2 of slot t; data[3]: min of all 4 anchors.
         uint32_t data[4][useGroupMin ? numSlots : 1u];
     };
     struct EmptyStorage {};
@@ -406,17 +446,287 @@ struct BlockAnchorRanks {
     [[no_unique_address]] cuda::std::conditional_t<Config::canonical, Storage, EmptyStorage> right;
 };
 
+/// @brief Elementwise min: single-cycle 2x16-bit SIMD @c __vminu2 when Packed2x16 is true.
+template <bool Packed2x16>
+[[nodiscard]] __device__ __forceinline__ uint32_t anchor_min(uint32_t a, uint32_t b) {
+    if constexpr (Packed2x16) {
+        return __vminu2(a, b);
+    } else {
+        return min(a, b);
+    }
+}
+
+/// @brief Warp-local log-depth shuffle reduction of 4-anchor groups (zero smem, zero block sync).
+template <typename Config, uint32_t Count, bool Packed2x16 = false>
+__device__ __forceinline__ void warp_reduce_anchor_pass(
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t ha0,
+    uint32_t ha1,
+    uint32_t ha2,
+    uint32_t ha3,
+    uint32_t* smallest
+) {
+    constexpr uint32_t full_warp = 0xFFFFFFFFu;
+    constexpr uint32_t span = Config::anchorSpan;
+    constexpr uint32_t full_groups = span / 4u;
+    constexpr uint32_t rem = span & 3u;
+    constexpr uint32_t mid = full_groups - 1u;
+    const uint32_t lane = threadIdx.x & 31u;
+
+    auto amin = [](uint32_t x, uint32_t y) -> uint32_t {
+        return anchor_min<Packed2x16>(x, y);
+    };
+
+    auto shfl_pair = [&](uint32_t val, uint32_t halo, uint32_t delta) -> uint32_t {
+        const uint32_t from_warp = __shfl_down_sync(full_warp, val, delta);
+        const uint32_t from_halo = __shfl_sync(full_warp, halo, (lane + delta) & 31u);
+        return (lane + delta < 32u) ? from_warp : from_halo;
+    };
+
+    const uint32_t g1 = amin(amin(a0, a1), amin(a2, a3));
+    const uint32_t hg1 = amin(amin(ha0, ha1), amin(ha2, ha3));
+
+    uint32_t g2 = g1;
+    uint32_t hg2 = hg1;
+    if constexpr (mid >= 2u) {
+        g2 = amin(g1, shfl_pair(g1, hg1, 1u));
+        hg2 = amin(hg1, __shfl_down_sync(full_warp, hg1, 1u));
+    }
+    uint32_t g4 = g2;
+    uint32_t hg4 = hg2;
+    if constexpr (mid >= 4u) {
+        g4 = amin(g2, shfl_pair(g2, hg2, 2u));
+        hg4 = amin(hg2, __shfl_down_sync(full_warp, hg2, 2u));
+    }
+    uint32_t g8 = g4;
+    uint32_t hg8 = hg4;
+    if constexpr (mid >= 8u) {
+        g8 = amin(g4, shfl_pair(g4, hg4, 4u));
+        hg8 = amin(hg4, __shfl_down_sync(full_warp, hg4, 4u));
+    }
+    uint32_t g16 = g8;
+    uint32_t hg16 = hg8;
+    if constexpr (mid >= 16u) {
+        g16 = amin(g8, shfl_pair(g8, hg8, 8u));
+        hg16 = amin(hg8, __shfl_down_sync(full_warp, hg8, 8u));
+    }
+
+    uint32_t common = a3;
+    uint32_t off = 1u;
+    if constexpr ((mid & 1u) != 0u) {
+        common = amin(common, shfl_pair(g1, hg1, off));
+        off += 1u;
+    }
+    if constexpr ((mid & 2u) != 0u) {
+        common = amin(common, shfl_pair(g2, hg2, off));
+        off += 2u;
+    }
+    if constexpr ((mid & 4u) != 0u) {
+        common = amin(common, shfl_pair(g4, hg4, off));
+        off += 4u;
+    }
+    if constexpr ((mid & 8u) != 0u) {
+        common = amin(common, shfl_pair(g8, hg8, off));
+        off += 8u;
+    }
+    if constexpr ((mid & 16u) != 0u) {
+        common = amin(common, shfl_pair(g16, hg16, off));
+        off += 16u;
+    }
+
+    const uint32_t h2 = a2;
+    const uint32_t h1 = amin(h2, a1);
+    const uint32_t h0 = amin(h1, a0);
+
+    if constexpr (rem == 0u) {
+        const uint32_t p0 = a0;
+        const uint32_t p1 = amin(p0, a1);
+        const uint32_t p2 = amin(p1, a2);
+        const uint32_t hp0 = ha0;
+        const uint32_t hp1 = amin(hp0, ha1);
+        const uint32_t hp2 = amin(hp1, ha2);
+        const uint32_t tail1 = shfl_pair(p0, hp0, full_groups);
+        const uint32_t tail2 = shfl_pair(p1, hp1, full_groups);
+        const uint32_t tail3 = shfl_pair(p2, hp2, full_groups);
+        smallest[0] = amin(common, h0);
+        smallest[1] = amin(common, amin(h1, tail1));
+        smallest[2] = amin(common, amin(h2, tail2));
+        smallest[3] = amin(common, tail3);
+    } else if constexpr (rem == 1u) {
+        const uint32_t t0 = shfl_pair(a0, ha0, full_groups);
+        const uint32_t t1 = shfl_pair(a1, ha1, full_groups);
+        const uint32_t t2 = shfl_pair(a2, ha2, full_groups);
+        const uint32_t tg = shfl_pair(g1, hg1, full_groups);
+        const uint32_t c0 = amin(common, t0);
+        smallest[0] = amin(c0, h0);
+        smallest[1] = amin(c0, amin(h1, t1));
+        smallest[2] = amin(c0, amin(h2, amin(t1, t2)));
+        smallest[3] = amin(common, tg);
+    } else if constexpr (rem == 2u) {
+        const uint32_t p1 = amin(a0, a1);
+        const uint32_t p2 = amin(p1, a2);
+        const uint32_t hp1 = amin(ha0, ha1);
+        const uint32_t hp2 = amin(hp1, ha2);
+        const uint32_t t01 = shfl_pair(p1, hp1, full_groups);
+        const uint32_t t012 = shfl_pair(p2, hp2, full_groups);
+        const uint32_t tg = shfl_pair(g1, hg1, full_groups);
+        const uint32_t u0 = shfl_pair(a0, ha0, full_groups + 1u);
+        const uint32_t cg = amin(common, tg);
+        smallest[0] = amin(amin(common, t01), h0);
+        smallest[1] = amin(amin(common, t012), h1);
+        smallest[2] = amin(cg, h2);
+        smallest[3] = amin(cg, u0);
+    } else {
+        const uint32_t p2 = amin(amin(a0, a1), a2);
+        const uint32_t hp2 = amin(amin(ha0, ha1), ha2);
+        const uint32_t t012 = shfl_pair(p2, hp2, full_groups);
+        const uint32_t tg = shfl_pair(g1, hg1, full_groups);
+        const uint32_t u0 = shfl_pair(a0, ha0, full_groups + 1u);
+        const uint32_t u01 = shfl_pair(amin(a0, a1), amin(ha0, ha1), full_groups + 1u);
+        const uint32_t cg = amin(common, tg);
+        smallest[0] = amin(amin(common, t012), h0);
+        smallest[1] = amin(cg, h1);
+        smallest[2] = amin(cg, amin(h2, u0));
+        smallest[3] = amin(cg, u01);
+    }
+}
+
+/// @brief Computes @p Count consecutive k-mer anchor offsets purely via warp shuffles.
+template <typename Config, uint32_t Count, typename TileElem>
+__device__ __forceinline__ void warp_consecutive_kmer_anchor_offsets(
+    const packed_kmer_t<Config>* kmers,
+    const TileElem* tile,
+    uint32_t* anchor_offsets,
+    packed_kmer_t<Config>* rc_first_out = nullptr,
+    packed_kmer_t<Config>* rc_last_out = nullptr
+) {
+    constexpr uint32_t width = Config::anchorWidth;
+    constexpr uint32_t span = Config::anchorSpan;
+    constexpr uint32_t num_halo = (span + 2u) / 4u;
+    constexpr uint32_t block_anchors = Config::cudaBlockSize * Count + span - 1u;
+    static_assert(Count == 4, "Warp shuffle anchor reduction requires Count == 4");
+    static_assert(num_halo <= 32u, "Warp halo exceeds 32 lanes");
+    static_assert(block_anchors <= kAnchorPositionMask + 1u, "Anchor positions overflow");
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t first = threadIdx.x * Count;
+    const auto own_key = [&](uint32_t i) {
+        const uint64_t anchor = i < span
+                                    ? extractPackedSubwindow<Config, width, Config::k>(kmers[0], i)
+                                    : pack_kmer_from_tile<Config, width>(tile, first + i);
+        return anchor_rank_key<Config>(anchor);
+    };
+    const uint32_t k0 = own_key(0);
+    const uint32_t k1 = own_key(1);
+    const uint32_t k2 = own_key(2);
+    const uint32_t k3 = own_key(3);
+
+    const uint32_t warp_halo_base = ((threadIdx.x & ~31u) + 32u) * Count;
+    const uint32_t hbase = warp_halo_base + lane * 4u;
+    uint32_t hk0 = ~uint32_t{0};
+    uint32_t hk1 = ~uint32_t{0};
+    uint32_t hk2 = ~uint32_t{0};
+    uint32_t hk3 = ~uint32_t{0};
+    bool hhas0 = false;
+    bool hhas1 = false;
+    bool hhas2 = false;
+    bool hhas3 = false;
+    if (lane < num_halo) {
+        hhas0 = (hbase + 0u < block_anchors);
+        hhas1 = (hbase + 1u < block_anchors);
+        hhas2 = (hbase + 2u < block_anchors);
+        hhas3 = (hbase + 3u < block_anchors);
+        if (hhas0) {
+            hk0 = anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, hbase + 0u));
+        }
+        if (hhas1) {
+            hk1 = anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, hbase + 1u));
+        }
+        if (hhas2) {
+            hk2 = anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, hbase + 2u));
+        }
+        if (hhas3) {
+            hk3 = anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, hbase + 3u));
+        }
+    }
+
+    uint32_t smallest_l[Count];
+    warp_reduce_anchor_pass<Config, Count>(
+        k0 | (first + 0u),
+        k1 | (first + 1u),
+        k2 | (first + 2u),
+        k3 | (first + 3u),
+        hhas0 ? (hk0 | (hbase + 0u)) : ~uint32_t{0},
+        hhas1 ? (hk1 | (hbase + 1u)) : ~uint32_t{0},
+        hhas2 ? (hk2 | (hbase + 2u)) : ~uint32_t{0},
+        hhas3 ? (hk3 | (hbase + 3u)) : ~uint32_t{0},
+        smallest_l
+    );
+
+    if constexpr (Config::canonical) {
+        uint32_t smallest_r[Count];
+        warp_reduce_anchor_pass<Config, Count>(
+            k0 | (kAnchorPositionMask - (first + 0u)),
+            k1 | (kAnchorPositionMask - (first + 1u)),
+            k2 | (kAnchorPositionMask - (first + 2u)),
+            k3 | (kAnchorPositionMask - (first + 3u)),
+            hhas0 ? (hk0 | (kAnchorPositionMask - (hbase + 0u))) : ~uint32_t{0},
+            hhas1 ? (hk1 | (kAnchorPositionMask - (hbase + 1u))) : ~uint32_t{0},
+            hhas2 ? (hk2 | (kAnchorPositionMask - (hbase + 2u))) : ~uint32_t{0},
+            hhas3 ? (hk3 | (kAnchorPositionMask - (hbase + 3u))) : ~uint32_t{0},
+            smallest_r
+        );
+        auto rc = reverse_complement_dna<Config::k>(kmers[0]);
+        if (rc_first_out != nullptr) {
+            *rc_first_out = rc;
+        }
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < Count; ++i) {
+            if (i > 0u) {
+                rc = slide_reverse_complement_dna<Config::k>(rc, packed_kmer_low_u64(kmers[i]));
+            }
+            const bool is_fwd = kmers[i] < rc;
+            const uint32_t pos =
+                is_fwd ? (smallest_l[i] & kAnchorPositionMask)
+                       : (kAnchorPositionMask - (smallest_r[i] & kAnchorPositionMask));
+            anchor_offsets[i] = pos - first - i;
+        }
+        if (rc_last_out != nullptr) {
+            *rc_last_out = rc;
+        }
+    } else {
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < Count; ++i) {
+            anchor_offsets[i] = (smallest_l[i] & kAnchorPositionMask) - first - i;
+        }
+    }
+}
+
+/// @brief Per-thread anchor head-suffix mins + 4th anchor kept in registers across __syncthreads().
+template <bool Canonical>
+struct OwnAnchorHead {
+    uint4 left;
+};
+
+template <>
+struct OwnAnchorHead<true> {
+    uint4 left;
+    uint4 right;
+};
+
 /**
  * @brief Ranks every anchor of a block's k-mers once into @p ranks and returns this thread's
- * fourth anchor rank (@c own.w, or @c uint2{left.w, right.w} in canonical mode) in a register.
+ * suffix-reduced head anchors (@c {h0, h1, h2, own_w}) in registers.
  *
  * Thread @c t holds the k-mers at @c t * Count and ranks the first @p Count anchors of
  * its first k-mer. The last warp also ranks the anchors past the block from @p tile.
  * Every thread of the block must call this together.
  */
 template <typename Config, uint32_t Count, typename TileElem>
-__device__ __forceinline__ cuda::std::conditional_t<Config::canonical, uint2, uint32_t>
-rank_block_anchors(
+__device__ __forceinline__ OwnAnchorHead<Config::canonical> rank_block_anchors(
     packed_kmer_t<Config> first_kmer,
     const TileElem* tile,
     BlockAnchorRanks<Config, Count>& ranks
@@ -440,9 +750,8 @@ rank_block_anchors(
     const uint32_t k1 = own_key(1);
     const uint32_t k2 = own_key(2);
     const uint32_t k3 = own_key(3);
-    const uint4 own_left = make_uint4(
-        k0 | (first + 0u), k1 | (first + 1u), k2 | (first + 2u), k3 | (first + 3u)
-    );
+    const uint4 own_left =
+        make_uint4(k0 | (first + 0u), k1 | (first + 1u), k2 | (first + 2u), k3 | (first + 3u));
     uint4 own_right{};
     if constexpr (Config::canonical) {
         own_right = make_uint4(
@@ -453,31 +762,37 @@ rank_block_anchors(
         );
     }
 
+    OwnAnchorHead<Config::canonical> head{};
     if constexpr (BlockAnchorRanks<Config, Count>::useGroupMin) {
         constexpr uint32_t num_groups = BlockAnchorRanks<Config, Count>::numGroups;
-        ranks.left.data[0][threadIdx.x] = own_left.x;
-        ranks.left.data[1][threadIdx.x] = own_left.y;
-        ranks.left.data[2][threadIdx.x] = own_left.z;
-        ranks.left.data[3][threadIdx.x] =
-            min(min(own_left.x, own_left.y), min(own_left.z, own_left.w));
+        auto write_slot =
+            [&](auto& storage, uint32_t slot, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+                const uint32_t p1 = min(a0, a1);
+                const uint32_t p2 = min(p1, a2);
+                storage.data[0][slot] = a0;
+                storage.data[1][slot] = p1;
+                storage.data[2][slot] = p2;
+                storage.data[3][slot] = min(p2, a3);
+                return make_uint4(p2, min(a1, a2), a2, a3);
+            };
+        head.left =
+            write_slot(ranks.left, threadIdx.x, own_left.x, own_left.y, own_left.z, own_left.w);
         if constexpr (Config::canonical) {
-            ranks.right.data[0][threadIdx.x] = own_right.x;
-            ranks.right.data[1][threadIdx.x] = own_right.y;
-            ranks.right.data[2][threadIdx.x] = own_right.z;
-            ranks.right.data[3][threadIdx.x] =
-                min(min(own_right.x, own_right.y), min(own_right.z, own_right.w));
+            head.right = write_slot(
+                ranks.right, threadIdx.x, own_right.x, own_right.y, own_right.z, own_right.w
+            );
         }
         const uint32_t past = threadIdx.x - (Config::cudaBlockSize - 32);
         if (past < num_groups) {
             const uint32_t slot = Config::cudaBlockSize + past;
             const uint32_t base = slot * 4u;
+            const bool has3 = (past + 1u < num_groups);
             const uint32_t pk0 =
                 anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, base + 0u));
             const uint32_t pk1 =
                 anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, base + 1u));
             const uint32_t pk2 =
                 anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, base + 2u));
-            const bool has3 = (past + 1u < num_groups);
             const uint32_t pk3 =
                 has3 ? anchor_rank_key<Config>(pack_kmer_from_tile<Config, width>(tile, base + 3u))
                      : ~uint32_t{0};
@@ -485,26 +800,22 @@ rank_block_anchors(
             const uint32_t a1 = pk1 | (base + 1u);
             const uint32_t a2 = pk2 | (base + 2u);
             const uint32_t a3 = has3 ? (pk3 | (base + 3u)) : ~uint32_t{0};
-            ranks.left.data[0][slot] = a0;
-            ranks.left.data[1][slot] = a1;
-            ranks.left.data[2][slot] = a2;
-            ranks.left.data[3][slot] = min(min(a0, a1), min(a2, a3));
+            (void)write_slot(ranks.left, slot, a0, a1, a2, a3);
             if constexpr (Config::canonical) {
                 const uint32_t r0 = pk0 | (kAnchorPositionMask - (base + 0u));
                 const uint32_t r1 = pk1 | (kAnchorPositionMask - (base + 1u));
                 const uint32_t r2 = pk2 | (kAnchorPositionMask - (base + 2u));
                 const uint32_t r3 =
                     has3 ? (pk3 | (kAnchorPositionMask - (base + 3u))) : ~uint32_t{0};
-                ranks.right.data[0][slot] = r0;
-                ranks.right.data[1][slot] = r1;
-                ranks.right.data[2][slot] = r2;
-                ranks.right.data[3][slot] = min(min(r0, r1), min(r2, r3));
+                (void)write_slot(ranks.right, slot, r0, r1, r2, r3);
             }
         }
     } else {
         ranks.left.vectors[threadIdx.x] = own_left;
+        head.left = own_left;
         if constexpr (Config::canonical) {
             ranks.right.vectors[threadIdx.x] = own_right;
+            head.right = own_right;
         }
         if (threadIdx.x >= Config::cudaBlockSize - 32u) {
             const uint32_t past = threadIdx.x - (Config::cudaBlockSize - 32u);
@@ -521,17 +832,13 @@ rank_block_anchors(
         }
     }
     __syncthreads();
-    if constexpr (Config::canonical) {
-        return make_uint2(own_left.w, own_right.w);
-    } else {
-        return own_left.w;
-    }
+    return head;
 }
 
 /// @brief Reduces one rank table (leftmost or rightmost) to per-k-mer smallest ranks.
 template <typename Config, uint32_t Count>
 __device__ __forceinline__ void reduce_anchor_ranks(
-    uint32_t own_w,
+    uint4 own_head,
     uint32_t* smallest,
     const typename BlockAnchorRanks<Config, Count>::Storage& storage
 ) {
@@ -539,29 +846,17 @@ __device__ __forceinline__ void reduce_anchor_ranks(
     if constexpr (BlockAnchorRanks<Config, Count>::useGroupMin) {
         constexpr uint32_t num_groups = BlockAnchorRanks<Config, Count>::numGroups;
         // Balanced reduction over own_w + group_min[t+1 .. t+num_groups-1].
-        uint32_t common = own_w;
+        uint32_t common = own_head.w;
         _Pragma("unroll")
         for (uint32_t g = 1u; g < num_groups; ++g) {
             common = min(common, storage.data[3][threadIdx.x + g]);
         }
-        const uint32_t r0 = storage.data[0][threadIdx.x];
-        const uint32_t r1 = storage.data[1][threadIdx.x];
-        const uint32_t r2 = storage.data[2][threadIdx.x];
-        const uint32_t t0 = storage.data[0][threadIdx.x + num_groups];
-        const uint32_t t1 = storage.data[1][threadIdx.x + num_groups];
-        const uint32_t t2 = storage.data[2][threadIdx.x + num_groups];
-
-        const uint32_t h2 = r2;
-        const uint32_t h1 = min(h2, r1);
-        const uint32_t h0 = min(h1, r0);
-
-        const uint32_t tail1 = t0;
-        const uint32_t tail2 = min(t0, t1);
-        const uint32_t tail3 = min(tail2, t2);
-
-        smallest[0] = min(common, h0);
-        smallest[1] = min(common, min(h1, tail1));
-        smallest[2] = min(common, min(h2, tail2));
+        const uint32_t tail1 = storage.data[0][threadIdx.x + num_groups];
+        const uint32_t tail2 = storage.data[1][threadIdx.x + num_groups];
+        const uint32_t tail3 = storage.data[2][threadIdx.x + num_groups];
+        smallest[0] = min(common, own_head.x);
+        smallest[1] = min(common, min(own_head.y, tail1));
+        smallest[2] = min(common, min(own_head.z, tail2));
         smallest[3] = min(common, tail3);
     } else {
         constexpr uint32_t thread_ranks = BlockAnchorRanks<Config, Count>::threadRanks;
@@ -616,30 +911,39 @@ __device__ __forceinline__ void reduce_anchor_ranks(
  */
 template <typename Config, uint32_t Count>
 __device__ __forceinline__ void consecutive_kmer_anchor_offsets(
-    cuda::std::conditional_t<Config::canonical, uint2, uint32_t> own_w,
+    OwnAnchorHead<Config::canonical> own_head,
     const packed_kmer_t<Config>* kmers,
     uint32_t* anchor_offsets,
-    const BlockAnchorRanks<Config, Count>& ranks
+    const BlockAnchorRanks<Config, Count>& ranks,
+    packed_kmer_t<Config>* rc_first_out = nullptr,
+    packed_kmer_t<Config>* rc_last_out = nullptr
 ) {
     if constexpr (Config::canonical) {
         uint32_t smallest_l[Count];
         uint32_t smallest_r[Count];
-        reduce_anchor_ranks<Config, Count>(own_w.x, smallest_l, ranks.left);
-        reduce_anchor_ranks<Config, Count>(own_w.y, smallest_r, ranks.right);
+        reduce_anchor_ranks<Config, Count>(own_head.left, smallest_l, ranks.left);
+        reduce_anchor_ranks<Config, Count>(own_head.right, smallest_r, ranks.right);
         auto rc = reverse_complement_dna<Config::k>(kmers[0]);
+        if (rc_first_out != nullptr) {
+            *rc_first_out = rc;
+        }
         _Pragma("unroll")
         for (uint32_t i = 0; i < Count; ++i) {
             if (i > 0u) {
                 rc = slide_reverse_complement_dna<Config::k>(rc, packed_kmer_low_u64(kmers[i]));
             }
             const bool is_fwd = kmers[i] < rc;
-            const uint32_t pos = is_fwd ? (smallest_l[i] & kAnchorPositionMask)
-                                        : (kAnchorPositionMask - (smallest_r[i] & kAnchorPositionMask));
+            const uint32_t pos =
+                is_fwd ? (smallest_l[i] & kAnchorPositionMask)
+                       : (kAnchorPositionMask - (smallest_r[i] & kAnchorPositionMask));
             anchor_offsets[i] = pos - threadIdx.x * Count - i;
+        }
+        if (rc_last_out != nullptr) {
+            *rc_last_out = rc;
         }
     } else {
         uint32_t smallest[Count];
-        reduce_anchor_ranks<Config, Count>(own_w, smallest, ranks.left);
+        reduce_anchor_ranks<Config, Count>(own_head.left, smallest, ranks.left);
         _Pragma("unroll")
         for (uint32_t i = 0; i < Count; ++i) {
             anchor_offsets[i] = (smallest[i] & kAnchorPositionMask) - threadIdx.x * Count - i;
@@ -655,13 +959,13 @@ __device__ __forceinline__ void consecutive_kmer_anchor_offsets(
  */
 template <typename Config, uint32_t Count>
 __device__ __forceinline__ void consecutive_kmer_minimizer_hashes(
-    cuda::std::conditional_t<Config::canonical, uint2, uint32_t> own_w,
+    OwnAnchorHead<Config::canonical> own_head,
     const packed_kmer_t<Config>* kmers,
     uint64_t* minimizers,
     uint32_t* anchor_offsets,
     const BlockAnchorRanks<Config, Count>& ranks
 ) {
-    consecutive_kmer_anchor_offsets<Config, Count>(own_w, kmers, anchor_offsets, ranks);
+    consecutive_kmer_anchor_offsets<Config, Count>(own_head, kmers, anchor_offsets, ranks);
     _Pragma("unroll")
     for (uint32_t i = 0; i < Count; ++i) {
         minimizers[i] = sampled_window_hash<Config, Config::m>(kmers[i], anchor_offsets[i]);
@@ -678,8 +982,7 @@ packed_kmer_minimizer_hash(packed_kmer_t<Config> packed_kmer) {
 }
 
 /// @brief Warp shuffle helper for both 64-bit and 128-bit packed k-mers.
-__device__ __forceinline__ uint64_t
-shfl_packed_kmer(uint32_t mask, uint64_t val, int src_lane) {
+__device__ __forceinline__ uint64_t shfl_packed_kmer(uint32_t mask, uint64_t val, int src_lane) {
     return __shfl_sync(mask, val, src_lane);
 }
 
@@ -699,7 +1002,7 @@ struct SmerKeyWindow {
     static constexpr uint32_t span = Config::findereSpan;
     static constexpr uint32_t total = span + Count - 1;
     static constexpr uint32_t keys_per_word =
-        (block_type::packedKeys && Config::hashCount == 1 && Count % 4 == 0) ? 4u
+        (block_type::packedKeys && Config::hashCount == 1 && Count % 4 == 0)   ? 4u
         : (block_type::packedKeys && Config::hashCount == 2 && Count % 2 == 0) ? 2u
                                                                                : 1u;
     static constexpr uint32_t key_bits = 32u / keys_per_word;
@@ -729,7 +1032,9 @@ struct SmerKeyWindow {
 template <typename Config, uint32_t Count>
 __device__ __forceinline__ void consecutive_kmer_smer_keys(
     const packed_kmer_t<Config>* kmers,
-    SmerKeyWindow<Config, Count>& smer_keys
+    SmerKeyWindow<Config, Count>& smer_keys,
+    const packed_kmer_t<Config>* rc_first = nullptr,
+    const packed_kmer_t<Config>* rc_last = nullptr
 ) {
     using Window = SmerKeyWindow<Config, Count>;
     using smer_key_t = typename Window::key_type;
@@ -756,16 +1061,21 @@ __device__ __forceinline__ void consecutive_kmer_smer_keys(
 
     packed_smer_t<Config> rc_smer{};
     if constexpr (Config::canonical) {
-        rc_smer = reverse_complement_dna<Config::s>(extract_local_smer(0));
+        if constexpr (std::same_as<packed_kmer_t<Config>, uint64_t>) {
+            rc_smer = (rc_first != nullptr)
+                          ? (*rc_first & packedWindowMask<Config, Config::s>())
+                          : reverse_complement_dna<Config::s>(extract_local_smer(0));
+        } else {
+            rc_smer = reverse_complement_dna<Config::s>(extract_local_smer(0));
+        }
     }
 
     auto compute_local = [&](uint32_t i) -> smer_key_t {
         packed_smer_t<Config> smer = extract_local_smer(i);
         if constexpr (Config::canonical) {
             if (i > 0u) {
-                rc_smer = slide_reverse_complement_dna<Config::s>(
-                    rc_smer, packed_kmer_low_u64(smer)
-                );
+                rc_smer =
+                    slide_reverse_complement_dna<Config::s>(rc_smer, packed_kmer_low_u64(smer));
             }
             if (rc_smer < smer) {
                 smer = rc_smer;
@@ -799,12 +1109,27 @@ __device__ __forceinline__ void consecutive_kmer_smer_keys(
         // are exactly the span-1 s-mers past the warp's own Count*32 s-mers.
         const packed_kmer_t<Config> warp_last_kmer =
             shfl_packed_kmer(full_warp, kmers[Count - 1], 31);
+        packed_kmer_t<Config> warp_last_rc{};
+        const bool have_last_rc = Config::canonical &&
+                                  std::same_as<packed_kmer_t<Config>, uint64_t> &&
+                                  (rc_last != nullptr);
+        if constexpr (Config::canonical && std::same_as<packed_kmer_t<Config>, uint64_t>) {
+            if (rc_last != nullptr) {
+                warp_last_rc = shfl_packed_kmer(full_warp, *rc_last, 31);
+            }
+        }
+        auto tail_smer_hash = [&](uint32_t off) -> uint64_t {
+            if constexpr (Config::canonical && std::same_as<packed_kmer_t<Config>, uint64_t>) {
+                if (have_last_rc) {
+                    return packed_kmer_smer_hash_from_rc<Config>(warp_last_kmer, warp_last_rc, off);
+                }
+            }
+            return packed_kmer_smer_hash<Config>(warp_last_kmer, off);
+        };
         if constexpr (span <= 33) {
             smer_key_t tail_word{};
             if (lane < span - 1) {
-                tail_word = filter_block<Config>::smerKey(
-                    packed_kmer_smer_hash<Config>(warp_last_kmer, lane + 1)
-                );
+                tail_word = filter_block<Config>::smerKey(tail_smer_hash(lane + 1));
             }
             if constexpr (K >= 2) {
                 tail_word |= __shfl_down_sync(full_warp, tail_word, 1) << key_bits;
@@ -824,14 +1149,10 @@ __device__ __forceinline__ void consecutive_kmer_smer_keys(
                 smer_keys.words[w] = (lane + delta < 32u) ? from_next : from_tail;
             }
         } else {
-            smer_key_t tail0 = filter_block<Config>::smerKey(
-                packed_kmer_smer_hash<Config>(warp_last_kmer, lane + 1)
-            );
+            smer_key_t tail0 = filter_block<Config>::smerKey(tail_smer_hash(lane + 1));
             smer_key_t tail1{};
             if (lane + 32u < span - 1u) {
-                tail1 = filter_block<Config>::smerKey(
-                    packed_kmer_smer_hash<Config>(warp_last_kmer, lane + 33u)
-                );
+                tail1 = filter_block<Config>::smerKey(tail_smer_hash(lane + 33u));
             }
             if constexpr (K >= 2) {
                 const smer_key_t t1_0 = __shfl_sync(full_warp, tail1, 0);

@@ -800,17 +800,16 @@ TEST_F(BloomFilterTest, LongRecordPerRecordAndAggregateQueriesMatchExactCounts) 
 
     std::vector<uint64_t> per_record_pos;
     std::vector<uint64_t> manual_pos;
-    const auto detailed = CUSBF_UNWRAP(filter.query_record_batch(
-        batch.view(),
-        [&](const cusbf::RecordQueryView& view) {
+    const auto detailed = CUSBF_UNWRAP(
+        filter.query_record_batch(batch.view(), [&](const cusbf::RecordQueryView& view) {
             per_record_pos.push_back(view.positive_kmers);
             uint64_t sum = 0;
             for (uint8_t h : view.hits) {
                 sum += h;
             }
             manual_pos.push_back(sum);
-        }
-    ));
+        })
+    );
 
     ASSERT_EQ(per_record_pos.size(), 4u);
     EXPECT_EQ(per_record_pos, manual_pos);
@@ -994,9 +993,7 @@ TEST(FilterTest, CanonicalDnaStrandInvarianceAndSpillExactness) {
     EXPECT_EQ(*rc_filter.count_contains_sequence(seq), expected_valid);
 
     const uint64_t neg_fp = *fwd_filter.count_contains_sequence(neg);
-    EXPECT_LT(
-        static_cast<double>(neg_fp) / static_cast<double>(neg.size() - Config::k + 1), 0.005
-    );
+    EXPECT_LT(static_cast<double>(neg_fp) / static_cast<double>(neg.size() - Config::k + 1), 0.005);
 }
 
 TEST(FilterTest, Wide128BitKmerDnaAndProteinRecallAndFpr) {
@@ -1071,7 +1068,8 @@ TEST(FilterTest, Wide128BitKmerDnaAndProteinRecallAndFpr) {
     // 4. 128-bit s-mers: DNA k=51 s=43 (std & canonical with heavy spilling), DNA k=64 s=56 & s=64,
     //    and Protein k=20 s=15 (75-bit s-mer).
     {
-        // Repeated motif guarantees primary shard saturation and exercises spill-chain s-mer hashes.
+        // Repeated motif guarantees primary shard saturation and exercises spill-chain s-mer
+        // hashes.
         const std::string motif = make_random_dna(20, 910);
         std::string seq = make_random_dna(4'000, 911) + "N";
         for (int r = 0; r < 60; ++r) {

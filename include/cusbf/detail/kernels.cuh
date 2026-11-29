@@ -196,8 +196,7 @@ warp_chain_queue_slot(BlockAnchorRanks<Config, k_stride>& ranks, uint32_t idx) {
     const uint32_t warp = threadIdx.x / 32u;
     if constexpr (BlockAnchorRanks<Config, k_stride>::useGroupMin) {
         static_assert(
-            BlockAnchorRanks<Config, k_stride>::numGroups <= 24,
-            "The previous warp reads the queue"
+            BlockAnchorRanks<Config, k_stride>::numGroups <= 24, "The previous warp reads the queue"
         );
         return ranks.left.data[idx >> 3][warp * 32u + 24u + (idx & 7u)];
     } else {
@@ -205,8 +204,9 @@ warp_chain_queue_slot(BlockAnchorRanks<Config, k_stride>& ranks, uint32_t idx) {
             BlockAnchorRanks<Config, k_stride>::threadRanks - k_stride <= 32 * k_stride - 32,
             "The previous warp reads the queue"
         );
-        return (reinterpret_cast<uint32_t*>(ranks.left.vectors) + 32 * k_stride * (warp + 1u) - 32)
-            [idx];
+        return (
+            reinterpret_cast<uint32_t*>(ranks.left.vectors) + 32 * k_stride * (warp + 1u) - 32
+        )[idx];
     }
 }
 
@@ -239,7 +239,11 @@ __device__ __forceinline__ void query_spill_chains(
         entries[s] = (thread_offset + s) | (ao << index_bits);
     }
 
+#if __CUDA_ARCH__ == 900
+    _Pragma("unroll 1")
+#else
     _Pragma("unroll")
+#endif
     for (uint32_t level = 1; level <= Config::spillLevels; ++level) {
         // Position of each open k-mer among the warp's, or past every chunk if closed.
         uint32_t slots[k_stride];
@@ -256,7 +260,11 @@ __device__ __forceinline__ void query_spill_chains(
         }
 
         open = 0;
+#if __CUDA_ARCH__ == 900
+        _Pragma("unroll 1")
+#else
         _Pragma("unroll")
+#endif
         for (uint32_t r = 0; r < k_stride; ++r) {
             if (r * 32 >= total) {
                 break;
@@ -285,7 +293,12 @@ __device__ __forceinline__ void query_spill_chains(
             const bool present = filter_ref<Config>::sectorized_contains_packed_kmer(kmer[0], w);
             if (!present && level < Config::spillLevels &&
                 (w[3] & filter_block<Config>::fullFlag) != 0) {
-                entries[r] = entry;
+                _Pragma("unroll")
+                for (uint32_t j = 0; j < k_stride; ++j) {
+                    if (j == r) {
+                        entries[j] = entry;
+                    }
+                }
                 open |= 1u << r;
             } else {
                 sink.emit_spill(block_start_kmer + local_idx, present);
@@ -319,10 +332,14 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
 
     packed_kmer_t<Config> kmers[k_stride];
     pack_consecutive_kmers_from_tile<Config, k_stride>(sequence_tile, thread_offset, kmers);
-    const auto own_w =
+    const auto own_head =
         rank_block_anchors<Config, k_stride>(kmers[0], sequence_tile, anchor_ranks);
     uint32_t anchor_offsets_arr[k_stride];
-    consecutive_kmer_anchor_offsets<Config, k_stride>(own_w, kmers, anchor_offsets_arr, anchor_ranks);
+    packed_kmer_t<Config> rc_first{};
+    packed_kmer_t<Config> rc_last{};
+    consecutive_kmer_anchor_offsets<Config, k_stride>(
+        own_head, kmers, anchor_offsets_arr, anchor_ranks, &rc_first, &rc_last
+    );
     uint32_t packed_anchor_offsets = 0;
     uint32_t mmer_offsets[k_stride];
     uint32_t mmer_pos[k_stride];
@@ -332,19 +349,16 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
         mmer_offsets[s] = sampled_window_offset<Config, Config::m>(anchor_offsets_arr[s]);
         mmer_pos[s] = thread_offset + s + mmer_offsets[s];
     }
-    SmerKeyWindow<Config, k_stride> smer_keys;
-    consecutive_kmer_smer_keys<Config, k_stride>(kmers, smer_keys);
-
     // K-mers absent from a full shard may sit further down its spill chain.
     uint32_t open = 0;
     uint32_t hit_mask = 0;
     constexpr uint32_t span = Config::findereSpan;
-    constexpr bool use_grouped_query =
-        (k_stride == 4) && (span >= k_stride) && (SmerKeyWindow<Config, k_stride>::total_words <= 18);
+    constexpr bool use_grouped_query = (k_stride == 4) && (span >= k_stride) &&
+                                       (SmerKeyWindow<Config, k_stride>::total_words <= 18);
 
     if constexpr (use_grouped_query) {
-        // Precompute Group 0's (and, if needed, Group 1's) shard while kmers[k_stride] is live
-        // so kmers[k_stride] and mmer_offsets[k_stride] die before the shard probe loops.
+        // Precompute Group 0's (and, if needed, Group 1's) shard and issue L2 prefetches
+        // before hashing s-mers so shard DRAM/L2 fetches overlap with s-mer hashing.
         const uint32_t p0 = mmer_pos[0];
         const uint32_t p3 = mmer_pos[k_stride - 1];
         const bool valid0 = (kmer_valid_mask & 1u) != 0u;
@@ -369,30 +383,38 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                 }
             }
         }
-        const uint64_t shard0 = filter_ref<Config>::packed_mmer_shard_index(
-            extractPackedSubwindow<Config, Config::m, Config::k>(kmers[0], mmer_offsets[0]),
-            num_shards
+        const uint64_t mmer0 = extract_canonical_subwindow_from_rc<Config, Config::m>(
+            kmers[0], rc_first, mmer_offsets[0]
         );
+        const uint64_t shard0 = filter_ref<Config>::canonical_mmer_shard_index(mmer0, num_shards);
         const uint64_t shard3 =
-            has_g1 ? filter_ref<Config>::packed_mmer_shard_index(
-                         extractPackedSubwindow<Config, Config::m, Config::k>(
-                             kmers[k_stride - 1], mmer_offsets[k_stride - 1]
+            has_g1 ? filter_ref<Config>::canonical_mmer_shard_index(
+                         extract_canonical_subwindow_from_rc<Config, Config::m>(
+                             kmers[k_stride - 1], rc_last, mmer_offsets[k_stride - 1]
                          ),
                          num_shards
                      )
                    : uint64_t{0};
+        if (has_g1) {
+            prefetchGlobalL2(shards + shard3);
+        }
+        SmerKeyWindow<Config, k_stride> smer_keys;
+        consecutive_kmer_smer_keys<Config, k_stride>(kmers, smer_keys, &rc_first, &rc_last);
 
 #if __CUDA_ARCH__ == 900
         // On Hopper (sm_90: 256 KB unified L1/smem, half-rate INT32 ALU), offload 4/8-to-1
         // word muxing on positive queries onto the idle MIO/LDS pipe via a bank-conflict-free
         // transposed scratchpad without adding an extra block barrier.
-        constexpr bool use_smem_word_mux = (Config::hashCount <= 2);
+        constexpr bool use_smem_word_mux = (Config::hashCount <= 3);
+#elif __CUDA_ARCH__ >= 1000
+        // On Blackwell (sm_100+), H=3 positive queries saturate ALU Heavy (>82%) while LSU is
+        // ~15% utilized; lazy smem word mux offloads H=3 word selection onto idle LDS.
+        constexpr bool use_smem_word_mux = (Config::hashCount == 3);
 #else
         constexpr bool use_smem_word_mux = false;
 #endif
         __shared__ uint32_t warp_shards[use_smem_word_mux ? (Config::cudaBlockSize / 32u) : 1u]
-                                       [use_smem_word_mux ? 8u : 1u]
-                                       [use_smem_word_mux ? 32u : 1u];
+                                       [use_smem_word_mux ? 8u : 1u][use_smem_word_mux ? 32u : 1u];
         const uint32_t warp = threadIdx.x >> 5;
         const uint32_t lane = threadIdx.x & 31u;
 
@@ -485,8 +507,8 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                 _Pragma("unroll")
                 for (uint32_t p = span; p < span + k_stride - 1; ++p) {
                     const uint32_t first_s = p - span + 1u;
-                    const uint32_t m = ((uint32_t{1} << k_stride) - 1u) &
-                                       ~((uint32_t{1} << first_s) - 1u);
+                    const uint32_t m =
+                        ((uint32_t{1} << k_stride) - 1u) & ~((uint32_t{1} << first_s) - 1u);
                     if ((alive & m) != 0u && !smer_hit(smer_keys[p])) {
                         alive &= ~m;
                     }
@@ -535,6 +557,8 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
             }
         }
     } else {
+        SmerKeyWindow<Config, k_stride> smer_keys;
+        consecutive_kmer_smer_keys<Config, k_stride>(kmers, smer_keys, &rc_first, &rc_last);
         _Pragma("unroll")
         for (uint32_t s = 0; s < k_stride; ++s) {
             const uint64_t local_idx = thread_offset + s;
@@ -1016,8 +1040,12 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
         thread_offset, block_kmers, block_all_valid, sequence_tile
     );
 
-    // Repeat only when a shard refusal or a warp with > RunQueue::capacity distinct runs
-    // leaves k-mers pending (rare outside random stress tests; 1 pass for >99% of blocks).
+    // For spilling inserts (DRAM/CAS-bound), warp-local shuffle anchor ranking eliminates all
+    // block barriers after tile prep so warps finish and retry independently.
+    constexpr bool use_warp_insert_anchors = (Config::spillLevels > 0) && (k_stride == 4) &&
+                                             (Config::anchorSpan >= 8) &&
+                                             (Config::anchorSpan <= 96);
+
     while (true) {
         uint64_t targets[k_stride];
         uint32_t packed_anchor_offsets = 0;
@@ -1025,26 +1053,47 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
         {
             packed_kmer_t<Config> kmers[k_stride];
             pack_consecutive_kmers_from_tile<Config, k_stride>(sequence_tile, thread_offset, kmers);
-            const auto own_w =
-                rank_block_anchors<Config, k_stride>(kmers[0], sequence_tile, scratch.anchor_ranks);
             uint32_t anchor_offsets_arr[k_stride];
-            consecutive_kmer_anchor_offsets<Config, k_stride>(
-                own_w, kmers, anchor_offsets_arr, scratch.anchor_ranks
-            );
+            packed_kmer_t<Config> rc_first{};
+            packed_kmer_t<Config> rc_last{};
+            if constexpr (use_warp_insert_anchors) {
+                warp_consecutive_kmer_anchor_offsets<Config, k_stride>(
+                    kmers, sequence_tile, anchor_offsets_arr, &rc_first, &rc_last
+                );
+            } else {
+                const auto own_head = rank_block_anchors<Config, k_stride>(
+                    kmers[0], sequence_tile, scratch.anchor_ranks
+                );
+                consecutive_kmer_anchor_offsets<Config, k_stride>(
+                    own_head, kmers, anchor_offsets_arr, scratch.anchor_ranks, &rc_first, &rc_last
+                );
+            }
+            packed_kmer_t<Config> rc_cur = rc_first;
             _Pragma("unroll")
             for (uint32_t s = 0; s < k_stride; ++s) {
+                if constexpr (Config::canonical) {
+                    if (s > 0u) {
+                        rc_cur = slide_reverse_complement_dna<Config::k>(
+                            rc_cur, packed_kmer_low_u64(kmers[s])
+                        );
+                    }
+                }
                 packed_anchor_offsets |= (anchor_offsets_arr[s] & 0xFFu) << (8u * s);
-                const uint32_t off = sampled_window_offset<Config, Config::m>(anchor_offsets_arr[s]);
-                const uint64_t mmer =
-                    extractPackedSubwindow<Config, Config::m, Config::k>(kmers[s], off);
-                targets[s] = filter_ref<Config>::packed_mmer_shard_index(mmer, num_shards);
+                const uint32_t off =
+                    sampled_window_offset<Config, Config::m>(anchor_offsets_arr[s]);
+                const uint64_t mmer = extract_canonical_subwindow_from_rc<Config, Config::m>(
+                    kmers[s], rc_cur, off
+                );
+                targets[s] = filter_ref<Config>::canonical_mmer_shard_index(mmer, num_shards);
             }
-            consecutive_kmer_smer_keys<Config, k_stride>(kmers, smer_keys);
+            consecutive_kmer_smer_keys<Config, k_stride>(kmers, smer_keys, &rc_first, &rc_last);
         }
-        // Every thread has finished reading scratch.anchor_ranks; reuse it as run_queues.
-        __syncthreads();
+        if constexpr (!use_warp_insert_anchors) {
+            // Every thread has finished reading scratch.anchor_ranks; reuse it as run_queues.
+            __syncthreads();
+        }
 
-        {
+        if constexpr (Config::spillLevels > 0) {
             bool primary_open = false;
             _Pragma("unroll")
             for (uint32_t s = 0; s < k_stride; ++s) {
@@ -1071,12 +1120,23 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
                     }
                 }
             }
+        } else {
+            _Pragma("unroll")
+            for (uint32_t s = 0; s < k_stride; ++s) {
+                targets[s] = ((todo & (1u << s)) == 0) ? kNoShard : (targets[s] | kUncappedShard);
+            }
         }
         todo = insert_runs<Config, k_stride>(
-            shards, targets, smer_keys, todo, scratch.run_queues[threadIdx.x / 32u], word_ceiling
+            shards, targets, smer_keys, todo, scratch.run_queues[threadIdx.x / 32u], shard_ceiling
         );
-        if (!__syncthreads_or(todo != 0)) {
-            break;
+        if constexpr (use_warp_insert_anchors) {
+            if (!__any_sync(0xFFFFFFFFu, todo != 0)) {
+                break;
+            }
+        } else {
+            if (!__syncthreads_or(todo != 0)) {
+                break;
+            }
         }
     }
 }
@@ -1148,9 +1208,14 @@ inline constexpr uint32_t kContainsTargetThreadsPerSM =
     (Config::hashCount <= 2 && Config::findereSpan <= 16) ? 1536u : 1024u;
 #endif
 
+template <typename Config>
+inline constexpr uint32_t kContainsMinBlocksPerSM =
+    (kContainsTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize;
+
 /// @brief Target resident threads per SM for insert kernels.
 /// For H <= 2: Hopper (sm_90) peaks at 6 blocks/SM (256 KB L1/smem); Ampere/Blackwell peak
-/// at 5 blocks/SM with zero spills; Turing (sm_75), H > 2, and wide findere spans cap at 4 blocks/SM.
+/// at 5 blocks/SM with zero spills; Turing (sm_75), H > 2, and wide findere spans cap at 4
+/// blocks/SM.
 template <typename Config>
 inline constexpr uint32_t kInsertTargetThreadsPerSM =
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
@@ -1158,8 +1223,12 @@ inline constexpr uint32_t kInsertTargetThreadsPerSM =
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     1024u;
 #else
-    (Config::hashCount <= 2 && Config::findereSpan <= 16) ? 1280u : 1024u;
+        (Config::hashCount <= 2 && Config::findereSpan <= 16) ? 1280u : 1024u;
 #endif
+
+template <typename Config>
+inline constexpr uint32_t kInsertMinBlocksPerSM =
+    (kInsertTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize;
 
 /**
  * @brief Query kernel: one byte per k-mer (1 = present, 0 = absent or invalid).
@@ -1167,10 +1236,8 @@ inline constexpr uint32_t kInsertTargetThreadsPerSM =
  * Threads stride @c kContainsSequenceStride k-mers and each lane loads its own shard.
  */
 template <typename Config>
-__global__ __launch_bounds__(
-    Config::cudaBlockSize,
-    (kContainsTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize
-) void contains_sequence_kmers_kernel(
+__global__
+__launch_bounds__(Config::cudaBlockSize, kContainsMinBlocksPerSM<Config>) void contains_sequence_kmers_kernel(
     const char* sequence,
     uint64_t num_kmers,
     const filter_block<Config>* shards,
@@ -1185,10 +1252,8 @@ __global__ __launch_bounds__(
  * @brief Query kernel: 1 bit per k-mer packed LSB-first into @c uint32_t words.
  */
 template <typename Config>
-__global__ __launch_bounds__(
-    Config::cudaBlockSize,
-    (kContainsTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize
-) void contains_sequence_kmers_bitpacked_kernel(
+__global__
+__launch_bounds__(Config::cudaBlockSize, kContainsMinBlocksPerSM<Config>) void contains_sequence_kmers_bitpacked_kernel(
     const char* sequence,
     uint64_t num_kmers,
     const filter_block<Config>* shards,
@@ -1203,10 +1268,8 @@ __global__ __launch_bounds__(
  * @brief Fused query + popcount kernel: accumulates total positive k-mers into @p total_hits_out.
  */
 template <typename Config>
-__global__ __launch_bounds__(
-    Config::cudaBlockSize,
-    (kContainsTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize
-) void count_contains_sequence_kmers_kernel(
+__global__
+__launch_bounds__(Config::cudaBlockSize, kContainsMinBlocksPerSM<Config>) void count_contains_sequence_kmers_kernel(
     const char* sequence,
     uint64_t num_kmers,
     const filter_block<Config>* shards,
@@ -1224,16 +1287,14 @@ __global__ __launch_bounds__(
  * shard in a warp are applied as one run.
  */
 template <typename Config>
-__global__ __launch_bounds__(
-    Config::cudaBlockSize,
-    (kInsertTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize
-) void insert_sequence_kmers_kernel(
+__global__
+__launch_bounds__(Config::cudaBlockSize, kInsertMinBlocksPerSM<Config>) void insert_sequence_kmers_kernel(
     const char* sequence,
     uint64_t num_kmers,
     filter_block<Config>* shards,
     uint64_t num_shards,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits),
-    int word_ceiling = static_cast<int>(Config::shardCeilingBits / 4)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
 ) {
     constexpr uint32_t k_stride = kInsertSequenceStride;
 
@@ -1304,10 +1365,8 @@ union DenseInsertScratch {
  * @brief Query kernel for a dense packed symbol buffer (@ref DensePackedKmerInput).
  */
 template <typename Config>
-__global__ __launch_bounds__(
-    Config::cudaBlockSize,
-    (kContainsTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize
-) void contains_dense_packed_kmers_kernel(
+__global__
+__launch_bounds__(Config::cudaBlockSize, kContainsMinBlocksPerSM<Config>) void contains_dense_packed_kmers_kernel(
     const uint64_t* words,
     uint64_t num_kmers,
     const filter_block<Config>* shards,
@@ -1351,16 +1410,14 @@ __global__ __launch_bounds__(
  * @brief Insert kernel for a dense packed symbol buffer (@ref DensePackedKmerInput).
  */
 template <typename Config>
-__global__ __launch_bounds__(
-    Config::cudaBlockSize,
-    (kInsertTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize
-) void insert_dense_packed_kmers_kernel(
+__global__
+__launch_bounds__(Config::cudaBlockSize, kInsertMinBlocksPerSM<Config>) void insert_dense_packed_kmers_kernel(
     const uint64_t* words,
     uint64_t num_kmers,
     filter_block<Config>* shards,
     uint64_t num_shards,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits),
-    int word_ceiling = static_cast<int>(Config::shardCeilingBits / 4)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
 ) {
     constexpr uint32_t k_stride = kInsertSequenceStride;
     constexpr uint64_t word_tile_capacity = dense_packed_insert_word_tile_capacity<Config>();

@@ -94,6 +94,11 @@ load128BitGlobal(const uint64_t* ptr, uint64_t& out0, uint64_t& out1) {
     asm volatile("ld.global.v2.u64 {%0, %1}, [%2];" : "=l"(out0), "=l"(out1) : "l"(ptr));
 }
 
+/// @brief Non-blocking L2 prefetch of a global memory address (zero register overhead).
+__device__ __forceinline__ void prefetchGlobalL2(const void* ptr) {
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(ptr));
+}
+
 /**
  * @brief OR-reduce a uint64_t across the lanes in a peer mask.
  *

@@ -79,8 +79,7 @@ class DeviceShardBuffer {
     DeviceShardBuffer(const DeviceShardBuffer&) = delete;
     DeviceShardBuffer& operator=(const DeviceShardBuffer&) = delete;
 
-    DeviceShardBuffer(DeviceShardBuffer&& other) noexcept
-        : data_(other.data_), size_(other.size_) {
+    DeviceShardBuffer(DeviceShardBuffer&& other) noexcept : data_(other.data_), size_(other.size_) {
         other.data_ = nullptr;
         other.size_ = 0;
     }
@@ -182,10 +181,7 @@ class filter {
         uint32_t shardCapBits = static_cast<uint32_t>(Config::shardCapBits)
     )
         : num_shards_(
-              std::max<uint64_t>(
-                  1,
-                  cuda::ceil_div(requestedFilterBits, Config::filterBlockBits)
-              )
+              std::max<uint64_t>(1, cuda::ceil_div(requestedFilterBits, Config::filterBlockBits))
           ),
           filter_bits_(num_shards_ * Config::filterBlockBits),
           d_shards_(num_shards_) {
@@ -701,9 +697,9 @@ class filter {
         uint64_t* d_count = fastx_state_.count_device_ptr();
         CUSBF_TRY(count_contains_sequence_async(d_sequence, d_count, stream));
         uint64_t total = 0;
-        CUSBF_CUDA_TRY(cudaMemcpyAsync(
-            &total, d_count, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream.get()
-        ));
+        CUSBF_CUDA_TRY(
+            cudaMemcpyAsync(&total, d_count, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream.get())
+        );
         CUSBF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
         return total;
     }
@@ -984,10 +980,7 @@ class filter {
      */
     [[nodiscard]] Result<void> clear(cuda::stream_ref stream = cudaStream_t{}) {
         CUSBF_CUDA_TRY(cudaMemsetAsync(
-            d_shards_.data(),
-            0,
-            d_shards_.size() * sizeof(block_type),
-            stream.get()
+            d_shards_.data(), 0, d_shards_.size() * sizeof(block_type), stream.get()
         ));
 
         CUSBF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
@@ -1474,8 +1467,11 @@ class filter {
                 );
             }
 
-            [[nodiscard]] Result<void>
-            finish_pipelined(detail::ChunkStreamPair& chunk_streams, size_t& ping, bool& has_inflight) {
+            [[nodiscard]] Result<void> finish_pipelined(
+                detail::ChunkStreamPair& chunk_streams,
+                size_t& ping,
+                bool& has_inflight
+            ) {
                 if (!has_inflight) {
                     return {};
                 }
@@ -1997,11 +1993,7 @@ class filter {
             cuda::ceil_div(numKmers, Config::cudaBlockSize * detail::kContainsSequenceStride);
         detail::contains_dense_packed_kmers_kernel<Config>
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                input.words.data(),
-                numKmers,
-                d_shards_.data(),
-                num_shards_,
-                d_output.data()
+                input.words.data(), numKmers, d_shards_.data(), num_shards_, d_output.data()
             );
         CUSBF_CUDA_TRY(cudaGetLastError());
         return {};
@@ -2052,11 +2044,7 @@ class filter {
 
         detail::contains_sequence_kmers_kernel<Config>
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                input.sequence.data(),
-                numKmers,
-                d_shards_.data(),
-                num_shards_,
-                d_output.data()
+                input.sequence.data(), numKmers, d_shards_.data(), num_shards_, d_output.data()
             );
         CUSBF_CUDA_TRY(cudaGetLastError());
         return {};
@@ -2074,11 +2062,7 @@ class filter {
 
         detail::contains_sequence_kmers_bitpacked_kernel<Config>
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                input.sequence.data(),
-                numKmers,
-                d_shards_.data(),
-                num_shards_,
-                d_bit_output.data()
+                input.sequence.data(), numKmers, d_shards_.data(), num_shards_, d_bit_output.data()
             );
         CUSBF_CUDA_TRY(cudaGetLastError());
         return {};
@@ -2099,11 +2083,7 @@ class filter {
 
         detail::count_contains_sequence_kmers_kernel<Config>
             <<<gridSize, Config::cudaBlockSize, 0, stream.get()>>>(
-                input.sequence.data(),
-                numKmers,
-                d_shards_.data(),
-                num_shards_,
-                d_count_out
+                input.sequence.data(), numKmers, d_shards_.data(), num_shards_, d_count_out
             );
         CUSBF_CUDA_TRY(cudaGetLastError());
         return {};
