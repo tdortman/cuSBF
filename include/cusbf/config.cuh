@@ -57,8 +57,11 @@ recommended_hash_count(uint16_t k, uint16_t s, uint16_t m, double target_bits_pe
     if (ideal_h < 1.4) {
         return 1;
     }
-    if (ideal_h < 2.8) {
+    if (ideal_h < 2.4) {
         return 2;
+    }
+    if (ideal_h < 3.4) {
+        return 3;
     }
     return 4;
 }
@@ -70,10 +73,8 @@ recommended_hash_count(uint16_t k, uint16_t s, uint16_t m, double target_bits_pe
  * shards dominates false positives at >= 10 bpk. Lowering the cap when mean shard fill is
  * low clips that tail into empty spill shards with minimal query overhead.
  */
-[[nodiscard]] constexpr uint32_t recommended_shard_cap_bits(
-    uint64_t hash_count,
-    double target_bits_per_kmer
-) {
+[[nodiscard]] constexpr uint32_t
+recommended_shard_cap_bits(uint64_t hash_count, double target_bits_per_kmer) {
     if (target_bits_per_kmer < 8.5 || hash_count <= 1) {
         return 144u;
     }
@@ -237,8 +238,8 @@ struct Config {
         "queryGroupSize must be a power of two"
     );
     static_assert(
-        hashCount % blockWordCount == 0 || blockWordCount % hashCount == 0,
-        "Hash count must divide or be a multiple of blockWordCount"
+        hashCount == 3 || hashCount % blockWordCount == 0 || blockWordCount % hashCount == 0,
+        "Hash count must be 3, divide, or be a multiple of blockWordCount"
     );
     static_assert(cudaBlockSize % 32 == 0, "CUDA block size must be a multiple of one warp");
     static_assert(
@@ -256,7 +257,6 @@ template <
     uint64_t HashCount_ = (K_ >= S_ && K_ - S_ >= 3) ? 2 : 4,
     uint64_t CudaBlockSize_ = 256,
     uint16_t SpillM_ = detail::default_spill_m<DnaAlphabet>(K_, M_)>
-using CanonicalConfig =
-    Config<K_, S_, M_, HashCount_, CudaBlockSize_, DnaAlphabet, SpillM_, true>;
+using CanonicalConfig = Config<K_, S_, M_, HashCount_, CudaBlockSize_, DnaAlphabet, SpillM_, true>;
 
 }  // namespace cusbf

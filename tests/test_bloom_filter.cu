@@ -677,7 +677,21 @@ TEST_F(BloomFilterTest, LowHashCountFindereInsertQueryAndSpillWork) {
             const uint32_t key = block::smerKey(hash);
             const uint64_t expected0 = block::template hashBitAddress<0>(hash);
             ASSERT_EQ(key & 0xFFu, expected0);
-            if constexpr (Config::hashCount == 2) {
+            if constexpr (Config::hashCount == 3) {
+                const uint64_t expected1 = block::template hashBitAddress<1>(hash);
+                const uint64_t expected2 = block::template hashBitAddress<2>(hash);
+                ASSERT_EQ((key >> 8) & 0xFFu, expected1);
+                ASSERT_EQ((key >> 16) & 0xFFu, expected2);
+                if constexpr (block::fullFlag != 0) {
+                    ASSERT_LT(expected0, uint64_t{128});
+                    ASSERT_LT(expected1, uint64_t{127});
+                    ASSERT_LT(expected2, uint64_t{255});
+                } else {
+                    ASSERT_LT(expected0, uint64_t{128});
+                    ASSERT_LT(expected1, uint64_t{128});
+                    ASSERT_LT(expected2, uint64_t{256});
+                }
+            } else if constexpr (Config::hashCount == 2) {
                 const uint64_t expected1 = block::template hashBitAddress<1>(hash);
                 ASSERT_EQ((key >> 8) & 0xFFu, expected1);
                 if constexpr (block::fullFlag != 0) {
@@ -702,6 +716,8 @@ TEST_F(BloomFilterTest, LowHashCountFindereInsertQueryAndSpillWork) {
         EXPECT_LT(fp * 100, negHits.size());
     };
 
+    verify.template operator()<cusbf::Config<31, 25, 18, 3>>();
+    verify.template operator()<cusbf::Config<31, 25, 18, 3, 256, cusbf::DnaAlphabet, 0>>();
     verify.template operator()<cusbf::Config<31, 25, 18, 2>>();
     verify.template operator()<cusbf::Config<31, 25, 18, 2, 256, cusbf::DnaAlphabet, 0>>();
     verify.template operator()<cusbf::Config<31, 25, 18, 1>>();
@@ -711,6 +727,7 @@ TEST_F(BloomFilterTest, LowHashCountFindereInsertQueryAndSpillWork) {
     static_assert(cusbf::Config<31, 31, 18>::hashCount == 4);
     static_assert(cusbf::recommended_hash_count(31, 25, 18, 5.4) == 1);
     static_assert(cusbf::recommended_hash_count(31, 25, 18, 10.7) == 2);
+    static_assert(cusbf::recommended_hash_count(31, 23, 18, 16.0) == 3);
     static_assert(cusbf::recommended_hash_count(31, 25, 18, 21.4) == 4);
     static_assert(cusbf::recommended_hash_count(31, 31, 18, 5.4) == 4);
 }

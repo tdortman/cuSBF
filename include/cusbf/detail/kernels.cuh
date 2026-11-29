@@ -400,16 +400,6 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
             uint64_t w[4];
             load_shard_words4<Config>(shards, shard, w);
             const bool is_full = (w[3] & filter_block<Config>::fullFlag) != 0;
-            if constexpr (use_smem_word_mux) {
-                warp_shards[warp][0][lane] = static_cast<uint32_t>(w[0]);
-                warp_shards[warp][1][lane] = static_cast<uint32_t>(w[0] >> 32);
-                warp_shards[warp][2][lane] = static_cast<uint32_t>(w[1]);
-                warp_shards[warp][3][lane] = static_cast<uint32_t>(w[1] >> 32);
-                warp_shards[warp][4][lane] = static_cast<uint32_t>(w[2]);
-                warp_shards[warp][5][lane] = static_cast<uint32_t>(w[2] >> 32);
-                warp_shards[warp][6][lane] = static_cast<uint32_t>(w[3]);
-                warp_shards[warp][7][lane] = static_cast<uint32_t>(w[3] >> 32);
-            }
             auto smer_hit = [&](typename filter_block<Config>::smer_key key) -> bool {
                 if constexpr (use_smem_word_mux) {
                     if constexpr (Config::hashCount == 1) {
@@ -417,8 +407,7 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                             filter_block<Config>::template sectorizedBitAddress<0>(key);
                         const uint32_t word = warp_shards[warp][addr >> 5][lane];
                         return ((word >> (addr & 31u)) & 1u) != 0u;
-                    } else {
-                        static_assert(Config::hashCount == 2);
+                    } else if constexpr (Config::hashCount == 2) {
                         const uint32_t a0 =
                             filter_block<Config>::template sectorizedBitAddress<0>(key);
                         const uint32_t a1 =
@@ -428,14 +417,56 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                         uint32_t hits = (w0 >> (a0 & 31u)) & (w1 >> (a1 & 31u));
                         asm("" : "+r"(hits));
                         return (hits & 1u) != 0u;
+                    } else {
+                        static_assert(Config::hashCount == 3);
+                        const uint32_t a0 =
+                            filter_block<Config>::template sectorizedBitAddress<0>(key);
+                        const uint32_t a1 =
+                            filter_block<Config>::template sectorizedBitAddress<1>(key);
+                        const uint32_t a2 =
+                            filter_block<Config>::template sectorizedBitAddress<2>(key);
+                        const uint32_t w0 = warp_shards[warp][a0 >> 5][lane];
+                        const uint32_t w1 = warp_shards[warp][4u + (a1 >> 5)][lane];
+                        const uint32_t w2 = warp_shards[warp][a2 >> 5][lane];
+                        uint32_t hits =
+                            (w0 >> (a0 & 31u)) & (w1 >> (a1 & 31u)) & (w2 >> (a2 & 31u));
+                        asm("" : "+r"(hits));
+                        return (hits & 1u) != 0u;
                     }
                 } else {
                     return filter_ref<Config>::smer_bits_set(key, w);
                 }
             };
             uint32_t alive = group;
+            constexpr bool lazy_smem_mux = use_smem_word_mux && (Config::hashCount >= 2);
+            if constexpr (lazy_smem_mux) {
+                // For H >= 2, most negative queries miss on the first common s-mer (~93% at
+                // 26% fill), so testing it in registers skips all 8 shared-memory word stores.
+                if (!filter_ref<Config>::smer_bits_set(smer_keys[k_stride - 1], w)) {
+                    alive = 0u;
+                } else {
+                    warp_shards[warp][0][lane] = static_cast<uint32_t>(w[0]);
+                    warp_shards[warp][1][lane] = static_cast<uint32_t>(w[0] >> 32);
+                    warp_shards[warp][2][lane] = static_cast<uint32_t>(w[1]);
+                    warp_shards[warp][3][lane] = static_cast<uint32_t>(w[1] >> 32);
+                    warp_shards[warp][4][lane] = static_cast<uint32_t>(w[2]);
+                    warp_shards[warp][5][lane] = static_cast<uint32_t>(w[2] >> 32);
+                    warp_shards[warp][6][lane] = static_cast<uint32_t>(w[3]);
+                    warp_shards[warp][7][lane] = static_cast<uint32_t>(w[3] >> 32);
+                }
+            } else if constexpr (use_smem_word_mux) {
+                warp_shards[warp][0][lane] = static_cast<uint32_t>(w[0]);
+                warp_shards[warp][1][lane] = static_cast<uint32_t>(w[0] >> 32);
+                warp_shards[warp][2][lane] = static_cast<uint32_t>(w[1]);
+                warp_shards[warp][3][lane] = static_cast<uint32_t>(w[1] >> 32);
+                warp_shards[warp][4][lane] = static_cast<uint32_t>(w[2]);
+                warp_shards[warp][5][lane] = static_cast<uint32_t>(w[2] >> 32);
+                warp_shards[warp][6][lane] = static_cast<uint32_t>(w[3]);
+                warp_shards[warp][7][lane] = static_cast<uint32_t>(w[3] >> 32);
+            }
+            constexpr uint32_t first_loop_p = lazy_smem_mux ? k_stride : (k_stride - 1u);
             _Pragma("unroll")
-            for (uint32_t p = k_stride - 1; p < span; ++p) {
+            for (uint32_t p = first_loop_p; p < span; ++p) {
                 if (alive == 0u) {
                     break;
                 }
@@ -590,7 +621,10 @@ __device__ __forceinline__ uint64_t insert_shard_index(
         if ((w[3] & filter_block<Config>::fullFlag) == 0) {
             const int bits = cuda::std::popcount(w[0]) + cuda::std::popcount(w[1]) +
                              cuda::std::popcount(w[2]) + cuda::std::popcount(w[3]);
-            if (bits < shard_cap_bits) {
+            // Level-1 spill shards allow +24 bits over a tight primary cap before cascading to
+            // level 2.
+            const int level_cap = (level == 1u) ? shard_cap_bits : min(shard_cap_bits + 24, 160);
+            if (bits < level_cap) {
                 primary_open = level == 1;
                 return shard;
             }
@@ -655,7 +689,7 @@ __device__ __forceinline__ bool apply_run(
     filter_block<Config>* shards,
     uint64_t shard,
     const uint64_t* masks,
-    int word_ceiling = static_cast<int>(Config::shardCeilingBits / 4)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
 ) {
     if ((masks[0] | masks[1] | masks[2] | masks[3]) == 0) {
         return true;
@@ -684,15 +718,16 @@ __device__ __forceinline__ bool apply_run(
     for (uint32_t i = 0; i < 4; ++i) {
         pending |= ((masks[i] & ~w[i]) != 0 ? 1u : 0u) << i;
     }
+    const int word_ceiling = min((shard_ceiling + 16) / 4, 62);
     while (pending != 0) {
-        _Pragma("unroll")
-        for (uint32_t i = 0; i < 4; ++i) {
-            const uint64_t data_bits = i == 3 ? ~flag : ~uint64_t{0};
-            if ((pending & (1u << i)) != 0 &&
-                cuda::std::popcount((w[i] | masks[i]) & data_bits) > word_ceiling) {
-                atomicOrWord(&words[3], flag);
-                return false;
-            }
+        const int b0 = cuda::std::popcount(w[0] | masks[0]);
+        const int b1 = cuda::std::popcount(w[1] | masks[1]);
+        const int b2 = cuda::std::popcount(w[2] | masks[2]);
+        const int b3 = cuda::std::popcount((w[3] | masks[3]) & ~flag);
+        const int max_word = max(max(b0, b1), max(b2, b3));
+        if (b0 + b1 + b2 + b3 > shard_ceiling || max_word > word_ceiling) {
+            atomicOrWord(&words[3], flag);
+            return false;
         }
         // All compare-and-swaps go out before any result is read: one round trip per try.
         // A word not sent reads back unchanged. A result set on some paths only would keep
@@ -771,6 +806,13 @@ __device__ __forceinline__ void set_smer_bits_smem(
         const uint32_t a1 = block::template sectorizedBitAddress<1>(key);
         atomicOr(&masks32[a0 >> 5][slot], uint32_t{1} << (a0 & 31u));
         atomicOr(&masks32[4u + (a1 >> 5)][slot], uint32_t{1} << (a1 & 31u));
+    } else if constexpr (Config::hashCount == 3) {
+        const uint32_t a0 = block::template sectorizedBitAddress<0>(key);
+        const uint32_t a1 = block::template sectorizedBitAddress<1>(key);
+        const uint32_t a2 = block::template sectorizedBitAddress<2>(key);
+        atomicOr(&masks32[a0 >> 5][slot], uint32_t{1} << (a0 & 31u));
+        atomicOr(&masks32[4u + (a1 >> 5)][slot], uint32_t{1} << (a1 & 31u));
+        atomicOr(&masks32[a2 >> 5][slot], uint32_t{1} << (a2 & 31u));
     } else {
         forEachHashIndex<Config>(
             [&]<uint64_t HashIndex>(std::integral_constant<uint64_t, HashIndex>) {
@@ -800,7 +842,7 @@ __device__ __forceinline__ uint32_t insert_runs(
     const SmerKeyWindow<Config, k_stride>& smer_keys,
     uint32_t todo,
     RunQueue& queue,
-    int word_ceiling = static_cast<int>(Config::shardCeilingBits / 4)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
 ) {
     constexpr uint32_t full_warp = 0xFFFFFFFFu;
     constexpr uint32_t span = Config::findereSpan;
@@ -927,7 +969,7 @@ __device__ __forceinline__ uint32_t insert_runs(
             const uint64_t hi = queue.masks32[2u * w + 1u][entry];
             masks[w] = lo | (hi << 32);
         }
-        if (!apply_run<Config>(shards, queue.shard[entry], masks, word_ceiling)) {
+        if (!apply_run<Config>(shards, queue.shard[entry], masks, shard_ceiling)) {
             queue.refused[entry] = 1u;
         }
     }
@@ -966,7 +1008,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
     uint64_t num_shards,
     InsertScratch<Config, k_stride>& scratch,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits),
-    int word_ceiling = static_cast<int>(Config::shardCeilingBits / 4)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
 ) {
     // Lanes past the block's k-mers insert nothing but still join the warp collectives.
     const uint32_t thread_offset = threadIdx.x * k_stride;
@@ -1221,7 +1263,7 @@ __global__ __launch_bounds__(
             num_shards,
             scratch,
             shard_cap_bits,
-            word_ceiling
+            shard_ceiling
         );
     } else {
         __shared__ alignas(4)
@@ -1237,7 +1279,7 @@ __global__ __launch_bounds__(
             num_shards,
             scratch,
             shard_cap_bits,
-            word_ceiling
+            shard_ceiling
         );
     }
 }
@@ -1349,7 +1391,7 @@ __global__ __launch_bounds__(
         num_shards,
         scratch.insert,
         shard_cap_bits,
-        word_ceiling
+        shard_ceiling
     );
 }
 

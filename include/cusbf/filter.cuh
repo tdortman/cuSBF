@@ -1044,15 +1044,15 @@ class filter {
     void set_shard_cap_bits(uint32_t cap_bits) noexcept {
         const uint32_t clamped = std::clamp<uint32_t>(cap_bits, 32u, 224u);
         shard_cap_bits_ = static_cast<int>(clamped);
-        const uint32_t ceil_bits = std::min<uint32_t>(clamped + 32u, 248u);
-        word_ceiling_ = static_cast<int>(std::clamp<uint32_t>(ceil_bits / 4u, 16u, 62u));
+        const uint32_t ceil_bits = std::min<uint32_t>(clamped + 16u, 248u);
+        word_ceiling_ = static_cast<int>(std::clamp<uint32_t>(ceil_bits, 48u, 248u));
     }
 
    private:
     uint64_t num_shards_{};
     uint64_t filter_bits_{};
     int shard_cap_bits_{static_cast<int>(Config::shardCapBits)};
-    int word_ceiling_{static_cast<int>(Config::shardCeilingBits / 4)};
+    int word_ceiling_{static_cast<int>(Config::shardCapBits + 16u)};
 
     detail::DeviceShardBuffer<block_type> d_shards_;
     mutable detail::FastxPipelineState fastx_state_;

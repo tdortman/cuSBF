@@ -270,6 +270,20 @@ class filter_ref {
                 static_cast<uint32_t>(w01 >> (a0 & 63u)) & static_cast<uint32_t>(w23 >> (a1 & 63u));
             asm("" : "+r"(hits));
             return (hits & 1u) != 0;
+        } else if constexpr (Config::hashCount == 3) {
+            const uint32_t a0 = block_type::template sectorizedBitAddress<0>(smer_key);
+            const uint32_t a1 = block_type::template sectorizedBitAddress<1>(smer_key);
+            const uint32_t a2 = block_type::template sectorizedBitAddress<2>(smer_key);
+            const uint64_t w01 = (a0 & 64u) ? shard_words[1] : shard_words[0];
+            const uint64_t w23 = (a1 & 64u) ? shard_words[3] : shard_words[2];
+            const uint64_t w2_01 = (a2 & 64u) ? shard_words[1] : shard_words[0];
+            const uint64_t w2_23 = (a2 & 64u) ? shard_words[3] : shard_words[2];
+            const uint64_t w2 = (a2 & 128u) ? w2_23 : w2_01;
+            uint32_t hits = static_cast<uint32_t>(w01 >> (a0 & 63u)) &
+                            static_cast<uint32_t>(w23 >> (a1 & 63u)) &
+                            static_cast<uint32_t>(w2 >> (a2 & 63u));
+            asm("" : "+r"(hits));
+            return (hits & 1u) != 0;
         } else {
             // Bit 0 of each shifted word is the tested bit.
             uint32_t hits = ~uint32_t{0};
