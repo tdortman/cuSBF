@@ -1124,3 +1124,102 @@ TEST(FilterTest, Wide128BitKmerDnaAndProteinRecallAndFpr) {
         );
     }
 }
+
+TEST(FilterTest, TwoChoicePrimaryRecallSpillCanonicalAndFpr) {
+    // Include random DNA, N separators, and heavy repeats to saturate both primary choices
+    // and exercise Pass-1+ spilling through spillM and k-mer levels.
+    std::string seq = make_random_dna(16'000, 1201);
+    const std::string repeat_core = "ACGTACGTATATGCGCACGT";
+    for (int i = 0; i < 400; ++i) {
+        seq += repeat_core;
+        seq += make_random_dna(20, 1300 + i);
+    }
+    seq += "NNNN";
+    seq += make_random_dna(4'000, 1701);
+    const std::string rc_seq = reverse_complement_ascii(seq);
+    const std::string neg = make_random_dna(50'000, 1801);
+
+    auto verify_cfg = [&]<typename Cfg>(const char* label, uint64_t filter_bits) {
+        cusbf::filter<Cfg> f(filter_bits);
+        ASSERT_TRUE(f.insert_sequence(seq).has_value()) << label;
+        const std::string& qseq = Cfg::canonical ? rc_seq : seq;
+        const auto hits = f.contains_sequence(qseq);
+        ASSERT_TRUE(hits.has_value()) << label;
+        const auto bp = f.contains_sequence_bitpacked(qseq);
+        ASSERT_TRUE(bp.has_value()) << label;
+
+        uint64_t expected_valid = 0;
+        for (size_t i = 0; i + Cfg::k <= qseq.size(); ++i) {
+            const bool valid = qseq.substr(i, Cfg::k).find('N') == std::string::npos;
+            if (valid) {
+                ++expected_valid;
+            }
+            EXPECT_EQ((*hits)[i], valid ? 1u : 0u) << label << " byte mismatch at " << i;
+            const uint32_t bit = ((*bp)[i >> 5] >> (i & 31u)) & 1u;
+            EXPECT_EQ(bit, valid ? 1u : 0u) << label << " bitpacked mismatch at " << i;
+        }
+        EXPECT_EQ(*f.count_contains_sequence(qseq), expected_valid) << label;
+        if (filter_bits >= (1ULL << 19)) {
+            const uint64_t fp = *f.count_contains_sequence(neg);
+            EXPECT_LT(
+                static_cast<double>(fp) / static_cast<double>(neg.size() - Cfg::k + 1), 0.01
+            ) << label;
+        }
+    };
+
+    // Standard H=1, H=2, H=3 with spilling, H=2 without spilling, and canonical H=2.
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 1, 256, cusbf::DnaAlphabet, 25, false, true>>(
+        "2c H=1 spill", 1ULL << 19
+    );
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 25, false, true>>(
+        "2c H=2 spill", 1ULL << 19
+    );
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 0, false, true>>(
+        "2c H=2 noSpill", 1ULL << 20
+    );
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 3, 256, cusbf::DnaAlphabet, 25, false, true>>(
+        "2c H=3 spill", 1ULL << 20
+    );
+    verify_cfg.template operator()<cusbf::CanonicalConfig<31, 23, 18, 2, 256, 25, true>>(
+        "2c canonical H=2", 1ULL << 19
+    );
+
+    // Non-grouped query path (s == k -> findereSpan == 1) and RunQueue capacity overflow (m == k
+    // -> >36 runs per warp, exercising Pass-1+ retry path).
+    verify_cfg.template operator()<
+        cusbf::Config<31, 31, 31, 4, 256, cusbf::DnaAlphabet, 0, false, true>>(
+        "2c non-grouped queue-overflow", 1ULL << 20
+    );
+
+    // Single-shard boundary (shard_a == shard_b == 0 for every k-mer).
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 25, false, true>>(
+        "2c single-shard", 256ULL
+    );
+
+    // Tight-memory FPR check (~7 bpk on 100k random DNA k-mers): 2-choice reduces FPR vs 1-choice.
+    {
+        using C1 = cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 25, false, false>;
+        using C2 = cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 25, false, true>;
+        const std::string pos = make_random_dna(100'000, 1901);
+        const std::string neg_big = make_random_dna(200'000, 1902);
+        const uint64_t filter_bits = 700'000ULL;
+
+        cusbf::filter<C1> f1(filter_bits, 144u);
+        cusbf::filter<C2> f2(filter_bits, 144u);
+        ASSERT_TRUE(f1.insert_sequence(pos).has_value());
+        ASSERT_TRUE(f2.insert_sequence(pos).has_value());
+
+        const uint64_t expected_pos = pos.size() - C1::k + 1;
+        EXPECT_EQ(*f1.count_contains_sequence(pos), expected_pos);
+        EXPECT_EQ(*f2.count_contains_sequence(pos), expected_pos);
+
+        const uint64_t fp1 = *f1.count_contains_sequence(neg_big);
+        const uint64_t fp2 = *f2.count_contains_sequence(neg_big);
+        EXPECT_LT(fp2, fp1);
+    }
+}

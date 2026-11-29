@@ -118,12 +118,29 @@ class filter_ref {
         return detail::fast_range(h ^ (h >> 33), num_blocks);
     }
 
+    /// @brief Independent secondary primary shard index for two-choice placement.
+    [[nodiscard]] __host__ __device__ static uint64_t
+    canonical_mmer_alt_shard_index(uint64_t canonical_mmer, uint64_t num_blocks) noexcept {
+        return detail::fast_range(
+            detail::hash64(canonical_mmer ^ 0x94D049BB133111EBULL), num_blocks
+        );
+    }
+
     /**
      * @brief Directly maps a packed m-mer to its shard index in @c [0, num_blocks).
      */
     [[nodiscard]] __host__ __device__ static uint64_t
     packed_mmer_shard_index(uint64_t packed_mmer, uint64_t num_blocks) noexcept {
         return detail::fast_range(packed_mmer_shard_hash(packed_mmer), num_blocks);
+    }
+
+    /// @brief Directly maps a packed m-mer to its secondary primary shard index.
+    [[nodiscard]] __host__ __device__ static uint64_t
+    packed_mmer_alt_shard_index(uint64_t packed_mmer, uint64_t num_blocks) noexcept {
+        if constexpr (Config::canonical) {
+            packed_mmer = detail::canonical_dna<Config::m>(packed_mmer);
+        }
+        return canonical_mmer_alt_shard_index(packed_mmer, num_blocks);
     }
 
     /// @brief Shard index for @p minimizer_hash within this filter.

@@ -134,6 +134,10 @@ class filter;
  * @tparam Alphabet_      byte-to-symbol alphabet encoding.
  * @tparam SpillM_        minimizer width that spreads the k-mers of a full shard (m < SpillM_ <= k,
  *                        default halfway between m and k), 0 turns spilling off.
+ * @tparam Canonical_     strand-invariant canonical DNA mode (default false).
+ * @tparam TwoChoice_     BlowChoc cost-aware two-choice primary shard placement (default false);
+ *                        reduces shard load variance and FPR ~3-6x at the cost of checking a
+ *                        second primary shard on misses.
  */
 template <
     uint16_t K_,
@@ -143,7 +147,8 @@ template <
     uint64_t CudaBlockSize_ = 256,
     Alphabet Alphabet_ = DnaAlphabet,
     uint16_t SpillM_ = detail::default_spill_m<Alphabet_>(K_, M_),
-    bool Canonical_ = false>
+    bool Canonical_ = false,
+    bool TwoChoice_ = false>
 struct Config {
     using Alphabet = Alphabet_;
 
@@ -157,6 +162,8 @@ struct Config {
     static constexpr uint64_t hashCount = HashCount_;
     /// Strand-invariant canonical DNA mode (indexes @c min(kmer, rc(kmer))).
     static constexpr bool canonical = Canonical_;
+    /// Cost-aware two-choice primary shard placement (BlowChoc power-of-two choices).
+    static constexpr bool twoChoice = TwoChoice_;
     /// Number of symbols in the alphabet.
     static constexpr uint64_t alphabetSize = Alphabet::symbolCount;
     /// Input bytes per symbol.
@@ -268,7 +275,9 @@ template <
     uint16_t M_,
     uint64_t HashCount_ = (K_ >= S_ && K_ - S_ >= 3) ? 2 : 4,
     uint64_t CudaBlockSize_ = 256,
-    uint16_t SpillM_ = detail::default_spill_m<DnaAlphabet>(K_, M_)>
-using CanonicalConfig = Config<K_, S_, M_, HashCount_, CudaBlockSize_, DnaAlphabet, SpillM_, true>;
+    uint16_t SpillM_ = detail::default_spill_m<DnaAlphabet>(K_, M_),
+    bool TwoChoice_ = false>
+using CanonicalConfig =
+    Config<K_, S_, M_, HashCount_, CudaBlockSize_, DnaAlphabet, SpillM_, true, TwoChoice_>;
 
 }  // namespace cusbf
