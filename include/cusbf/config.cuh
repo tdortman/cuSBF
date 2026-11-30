@@ -84,16 +84,22 @@ recommended_hash_count(uint16_t k, uint16_t s, uint16_t m, double target_bits_pe
  * Because findere shard FPR scales as @c (b/256)^(H*(k-s+1)), a small tail of over-loaded
  * shards dominates false positives at >= 10 bpk. Lowering the cap when mean shard fill is
  * low clips that tail into empty spill shards with minimal query overhead.
+ *
+ * @param shard_bits Bits per shard, @ref Config::shardBits (512 with wide shards).
  */
-[[nodiscard]] constexpr uint32_t
-recommended_shard_cap_bits(uint64_t hash_count, double target_bits_per_kmer) {
+[[nodiscard]] constexpr uint32_t recommended_shard_cap_bits(
+    uint64_t hash_count,
+    double target_bits_per_kmer,
+    uint64_t shard_bits = 256
+) {
+    const auto scale = static_cast<uint32_t>(shard_bits / 256);
     if (target_bits_per_kmer < 8.5 || hash_count <= 1) {
-        return 144u;
+        return 144u * scale;
     }
     if (target_bits_per_kmer < 16.0) {
-        return (hash_count >= 2) ? 120u : 144u;
+        return ((hash_count >= 2) ? 120u : 144u) * scale;
     }
-    return 128u;
+    return 128u * scale;
 }
 
 namespace detail {
@@ -138,6 +144,10 @@ class filter;
  * @tparam TwoChoice_     BlowChoc cost-aware two-choice primary shard placement (default false);
  *                        reduces shard load variance and FPR ~3-6x at the cost of checking a
  *                        second primary shard on misses.
+ * @tparam WideShards_    512-bit shards made of two 256-bit blocks (default false). Each s-mer
+ *                        keeps its bits in the block its hash picks, which evens out shard
+ *                        load and lowers FPR at the cost of a second 32-byte sector per
+ *                        inserted or found run. Combines with @p TwoChoice_.
  */
 template <
     uint16_t K_,
@@ -148,7 +158,8 @@ template <
     Alphabet Alphabet_ = DnaAlphabet,
     uint16_t SpillM_ = detail::default_spill_m<Alphabet_>(K_, M_),
     bool Canonical_ = false,
-    bool TwoChoice_ = false>
+    bool TwoChoice_ = false,
+    bool WideShards_ = false>
 struct Config {
     using Alphabet = Alphabet_;
 
@@ -164,6 +175,8 @@ struct Config {
     static constexpr bool canonical = Canonical_;
     /// Cost-aware two-choice primary shard placement (BlowChoc power-of-two choices).
     static constexpr bool twoChoice = TwoChoice_;
+    /// 512-bit shards: two 256-bit blocks, each s-mer in the block its hash picks.
+    static constexpr bool wideShards = WideShards_;
     /// Number of symbols in the alphabet.
     static constexpr uint64_t alphabetSize = Alphabet::symbolCount;
     /// Input bytes per symbol.
@@ -172,15 +185,21 @@ struct Config {
     static constexpr uint64_t symbolBits = cuda::std::bit_width(alphabetSize - 1);
     /// Low @ref symbolBits mask for one encoded symbol.
     static constexpr uint64_t symbolMask = (uint64_t{1} << symbolBits) - 1;
-    /// Bits per shard (filter block).
+    /// Bits per filter block, the unit that holds all bits of one s-mer.
     static constexpr uint64_t filterBlockBits = 256;
+    /// Filter blocks per shard.
+    static constexpr uint64_t shardBlocks = wideShards ? 2 : 1;
+    /// Bits per shard, the unit a minimizer selects.
+    static constexpr uint64_t shardBits = filterBlockBits * shardBlocks;
     /// CUDA threads per kernel block.
     static constexpr uint64_t cudaBlockSize = CudaBlockSize_;
 
     /// Bits per shard word.
     static constexpr uint64_t wordBits = 64;
-    /// 64-bit words per 256-bit shard.
+    /// 64-bit words per 256-bit filter block.
     static constexpr uint64_t blockWordCount = filterBlockBits / wordBits;
+    /// 64-bit words per shard.
+    static constexpr uint64_t shardWords = blockWordCount * shardBlocks;
     /// M-mers per k-mer window.
     static constexpr uint64_t minimizerSpan = k - m + 1;
     /// Shortest anchor of @ref detail::mod_anchor_width.
@@ -211,9 +230,9 @@ struct Config {
     /// Shards a k-mer can spill to after its minimizer shard.
     static constexpr uint32_t spillLevels = spillM == 0 ? 0 : (spillM < k ? 2 : 1);
     /// Set bits from which a shard is full and takes no k-mers it does not contain.
-    static constexpr uint64_t shardCapBits = filterBlockBits * 9 / 16;
-    /// Four times the set bits any word of a shard may hold, however inserts race.
-    static constexpr uint64_t shardCeilingBits = filterBlockBits * 11 / 16;
+    static constexpr uint64_t shardCapBits = shardBits * 9 / 16;
+    /// @ref shardWords times the set bits any word of a shard may hold, however inserts race.
+    static constexpr uint64_t shardCeilingBits = shardBits * 11 / 16;
 
     static_assert(k > 0, "k must be positive");
     static_assert(symbolWidth > 0, "alphabet symbolWidth must be positive");
@@ -276,8 +295,18 @@ template <
     uint64_t HashCount_ = (K_ >= S_ && K_ - S_ >= 3) ? 2 : 4,
     uint64_t CudaBlockSize_ = 256,
     uint16_t SpillM_ = detail::default_spill_m<DnaAlphabet>(K_, M_),
-    bool TwoChoice_ = false>
-using CanonicalConfig =
-    Config<K_, S_, M_, HashCount_, CudaBlockSize_, DnaAlphabet, SpillM_, true, TwoChoice_>;
+    bool TwoChoice_ = false,
+    bool WideShards_ = false>
+using CanonicalConfig = Config<
+    K_,
+    S_,
+    M_,
+    HashCount_,
+    CudaBlockSize_,
+    DnaAlphabet,
+    SpillM_,
+    true,
+    TwoChoice_,
+    WideShards_>;
 
 }  // namespace cusbf

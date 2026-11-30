@@ -232,9 +232,12 @@ class filter_ref {
             if (!present) {
                 break;
             }
-            present = smer_bits_set(
-                detail::packed_kmer_smer_key<Config>(packed_kmer, smer_offset), shard_words
-            );
+            const auto smer_key = detail::packed_kmer_smer_key<Config>(packed_kmer, smer_offset);
+            if constexpr (Config::wideShards) {
+                present = smer_bits_set_shard(smer_key, shard_words);
+            } else {
+                present = smer_bits_set(smer_key, shard_words);
+            }
         }
         return present;
     }
@@ -243,7 +246,7 @@ class filter_ref {
      * @brief Tests sectorized membership from precomputed findere s-mer keys.
      *
      * @param smer_keys    The @ref Config::findereSpan s-mer keys of one k-mer, in order.
-     * @param shard_words  Four 64-bit words of the target shard.
+     * @param shard_words  All @ref Config::shardWords words of the target shard.
      */
     template <typename Keys>
     [[nodiscard]] __device__ static bool sectorized_contains_smer_keys(
@@ -257,7 +260,11 @@ class filter_ref {
             if (!present) {
                 break;
             }
-            present = smer_bits_set(smer_keys[base_offset + smer_offset], shard_words);
+            if constexpr (Config::wideShards) {
+                present = smer_bits_set_shard(smer_keys[base_offset + smer_offset], shard_words);
+            } else {
+                present = smer_bits_set(smer_keys[base_offset + smer_offset], shard_words);
+            }
         }
         return present;
     }
@@ -290,7 +297,34 @@ class filter_ref {
         }
     }
 
-    /// @brief True when every Bloom bit of @p smer_key is set in @p shard_words.
+    /**
+     * @brief True when every Bloom bit of @p smer_key is set in its filter block of
+     * @p shard_words, all @ref Config::shardWords words of a shard.
+     *
+     * @param first_block Filter block held by the first four words of @p shard_words; the
+     *                    other block of a wide shard follows it.
+     */
+    [[nodiscard]] __device__ __forceinline__ static bool smer_bits_set_shard(
+        typename block_type::smer_key smer_key,
+        const uint64_t* shard_words,
+        uint32_t first_block = 0
+    ) {
+        if constexpr (Config::wideShards) {
+            const bool other = block_type::smerBlock(smer_key) != first_block;
+            const uint64_t block_words[4] = {
+                other ? shard_words[4] : shard_words[0],
+                other ? shard_words[5] : shard_words[1],
+                other ? shard_words[6] : shard_words[2],
+                other ? shard_words[7] : shard_words[3],
+            };
+            return smer_bits_set(smer_key, block_words);
+        } else {
+            return smer_bits_set(smer_key, shard_words);
+        }
+    }
+
+    /// @brief True when every Bloom bit of @p smer_key is set in the four words
+    /// @p shard_words of its filter block.
     [[nodiscard]] __device__ static bool
     smer_bits_set(typename block_type::smer_key smer_key, const uint64_t* shard_words) {
         if constexpr (Config::hashCount == 1) {

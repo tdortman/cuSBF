@@ -12,10 +12,11 @@
 namespace cusbf {
 
 /**
- * @brief One 256-bit filter block stored as an array of Config::blockWordCount words.
+ * @brief One shard: @ref Config::shardBlocks 256-bit filter blocks of
+ * Config::blockWordCount words each.
  *
  * Each shard is addressed as a unit: a minimizer hash selects the shard,
- * and the s-mer-derived hashes set/test bits within it.
+ * and the s-mer-derived hashes set/test bits within one of its filter blocks.
  */
 template <typename Config>
 struct alignas(32) filter_block {
@@ -31,13 +32,13 @@ struct alignas(32) filter_block {
     static constexpr uint64_t sectorMask = (1ULL << sectorBitsLog2) - 1;
     static constexpr int hashShift = 64 - sectorBitsLog2;
     static constexpr bool useBitSlicing = Config::hashCount * sectorBitsLog2 <= 64;
-    /// Top bit of the last word, set once the shard is full and its k-mers spill
-    /// (@ref Config::spillLevels). Zero when spilling is off.
+    /// Top bit of the last word of every filter block, set once the shard is full and its
+    /// k-mers spill (@ref Config::spillLevels). Zero when spilling is off.
     static constexpr uint64_t fullFlag = uint64_t{Config::spillLevels > 0} << (wordBits - 1);
 
-    /// Sector words, hash @c i maps to word @c i % blockWordCount (or a wider sector
-    /// when @c hashCount < blockWordCount).
-    uint64_t words[wordCount];
+    /// Sector words of each filter block, hash @c i maps to word @c i % blockWordCount (or
+    /// a wider sector when @c hashCount < blockWordCount).
+    uint64_t words[Config::shardWords];
 
     /// Whether an s-mer's bit addresses fit one byte each in a 32-bit key.
     static constexpr bool packedKeys =
@@ -45,6 +46,19 @@ struct alignas(32) filter_block {
                            Config::hashCount == 3 || Config::hashCount == 4);
     /// What an s-mer's bit addresses are read from: packed addresses, or the s-mer hash.
     using smer_key = cuda::std::conditional_t<packedKeys, uint32_t, uint64_t>;
+    /// Key bit that picks an s-mer's filter block within a wide shard. It stays within the
+    /// 16 bits a key of one or two addresses packs into.
+    static constexpr uint32_t blockSelectShift =
+        !packedKeys ? 0 : (Config::hashCount <= 2 ? 15 : 31);
+
+    /// @brief Filter block of its shard that holds the bits of the s-mer with @p key.
+    [[nodiscard]] constexpr __host__ __device__ static uint32_t smerBlock(smer_key key) {
+        if constexpr (Config::wideShards) {
+            return static_cast<uint32_t>(key >> blockSelectShift) & 1u;
+        } else {
+            return 0;
+        }
+    }
 
     /**
      * @brief Bit position within the sector of @p HashIndex for @p baseHash.
@@ -105,11 +119,15 @@ struct alignas(32) filter_block {
 
     /**
      * @brief Key of the s-mer with hash @p smerHash. Packed, byte @c i holds
-     * @ref hashBitAddress for hash index @c i.
+     * @ref hashBitAddress for hash index @c i, and bit @ref blockSelectShift the filter
+     * block of a wide shard: the lowest hash bit, which no packed address reads.
      */
     [[nodiscard]] constexpr __host__ __device__ static smer_key smerKey(uint64_t smerHash) {
         if constexpr (packedKeys) {
             const auto high = static_cast<uint32_t>(smerHash >> 32);
+            const uint32_t block = Config::wideShards
+                                       ? (static_cast<uint32_t>(smerHash) & 1u) << blockSelectShift
+                                       : 0u;
             if constexpr (Config::hashCount == 4) {
                 uint32_t last;
                 if constexpr (fullFlag != 0) {
@@ -117,7 +135,8 @@ struct alignas(32) filter_block {
                 } else {
                     last = (high << 16) & 0x3F000000u;
                 }
-                return (high >> 26) | ((high >> 12) & 0x3F00u) | ((high << 2) & 0x3F0000u) | last;
+                return (high >> 26) | ((high >> 12) & 0x3F00u) | ((high << 2) & 0x3F0000u) | last |
+                       block;
             } else if constexpr (Config::hashCount == 3) {
                 const uint32_t a0 = high >> 25;
                 uint32_t a1;
@@ -129,7 +148,7 @@ struct alignas(32) filter_block {
                     a1 = (high >> 18) & 0x7Fu;
                     a2 = (high >> 10) & 0xFFu;
                 }
-                return a0 | (a1 << 8) | (a2 << 16);
+                return a0 | (a1 << 8) | (a2 << 16) | block;
             } else if constexpr (Config::hashCount == 2) {
                 const uint32_t a0 = high >> 25;
                 uint32_t a1;
@@ -138,13 +157,13 @@ struct alignas(32) filter_block {
                 } else {
                     a1 = (high >> 18) & 0x7Fu;
                 }
-                return a0 | (a1 << 8);
+                return a0 | (a1 << 8) | block;
             } else {
                 static_assert(Config::hashCount == 1);
                 if constexpr (fullFlag != 0) {
-                    return ((high >> 16) * 255u) >> 16;
+                    return (((high >> 16) * 255u) >> 16) | block;
                 } else {
-                    return high >> 24;
+                    return (high >> 24) | block;
                 }
             }
         } else {
@@ -155,15 +174,17 @@ struct alignas(32) filter_block {
     /// @brief Bit position within its sector for an s-mer key.
     template <uint64_t HashIndex>
     [[nodiscard]] __device__ __forceinline__ static uint32_t sectorizedBitAddress(smer_key key) {
+        // A wide shard's block select bit sits above the last address of a packed key.
+        constexpr bool wide = Config::wideShards;
         if constexpr (!packedKeys) {
             return static_cast<uint32_t>(hashBitAddress<HashIndex>(key));
         } else if constexpr (Config::hashCount == 1) {
-            return key;
+            return wide ? (key & 0xFFu) : key;
         } else if constexpr (Config::hashCount == 2) {
             if constexpr (HashIndex == 0) {
                 return key & 0x7Fu;
             } else {
-                return key >> 8;
+                return wide ? ((key >> 8) & 0x7Fu) : (key >> 8);
             }
         } else if constexpr (Config::hashCount == 3) {
             if constexpr (HashIndex == 0) {
@@ -171,10 +192,10 @@ struct alignas(32) filter_block {
             } else if constexpr (HashIndex == 1) {
                 return (key >> 8) & 0x7Fu;
             } else {
-                return key >> 16;
+                return wide ? ((key >> 16) & 0xFFu) : (key >> 16);
             }
         } else if constexpr (HashIndex == 3) {
-            return key >> 24;
+            return wide ? ((key >> 24) & 0x3Fu) : (key >> 24);
         } else {
             return __byte_perm(key, 0, 0x4440 + HashIndex);
         }

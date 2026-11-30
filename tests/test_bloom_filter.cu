@@ -1223,3 +1223,134 @@ TEST(FilterTest, TwoChoicePrimaryRecallSpillCanonicalAndFpr) {
         EXPECT_LT(fp2, fp1);
     }
 }
+
+TEST(FilterTest, WideShardsRecallSpillTwoChoiceAndFpr) {
+    using Wide = cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 25, false, false, true>;
+    using WideTwoChoice =
+        cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 25, false, true, true>;
+
+    // 300,000 bits -> ceil(300000 / 512) = 586 shards of two 256-bit blocks, with caps
+    // counted over both blocks.
+    {
+        cusbf::filter<Wide> filter(300'000ULL);
+        EXPECT_EQ(filter.num_shards(), 586ULL);
+        EXPECT_EQ(filter.filter_bits(), 586ULL * 512ULL);
+        EXPECT_EQ(filter.shard_cap_bits(), 288u);
+        EXPECT_EQ(cusbf::recommended_shard_cap_bits(2, 11.0, Wide::shardBits), 240u);
+    }
+
+    // Random DNA, N separators, and heavy repeats that fill shards past their cap, so
+    // k-mers spill and queries read both blocks at every level.
+    std::string seq = make_random_dna(16'000, 2201);
+    const std::string repeat_core = "ACGTACGTATATGCGCACGT";
+    for (int i = 0; i < 400; ++i) {
+        seq += repeat_core;
+        seq += make_random_dna(20, 2300 + i);
+    }
+    seq += "NNNN";
+    seq += make_random_dna(4'000, 2701);
+    const std::string rc_seq = reverse_complement_ascii(seq);
+    const std::string neg = make_random_dna(50'000, 2801);
+
+    auto verify_cfg = [&]<typename Cfg>(const char* label, uint64_t filter_bits) {
+        cusbf::filter<Cfg> f(filter_bits);
+        ASSERT_TRUE(f.insert_sequence(seq).has_value()) << label;
+        const std::string& qseq = Cfg::canonical ? rc_seq : seq;
+        const auto hits = f.contains_sequence(qseq);
+        ASSERT_TRUE(hits.has_value()) << label;
+        const auto bp = f.contains_sequence_bitpacked(qseq);
+        ASSERT_TRUE(bp.has_value()) << label;
+
+        uint64_t expected_valid = 0;
+        for (size_t i = 0; i + Cfg::k <= qseq.size(); ++i) {
+            const bool valid = qseq.substr(i, Cfg::k).find('N') == std::string::npos;
+            if (valid) {
+                ++expected_valid;
+            }
+            EXPECT_EQ((*hits)[i], valid ? 1u : 0u) << label << " byte mismatch at " << i;
+            const uint32_t bit = ((*bp)[i >> 5] >> (i & 31u)) & 1u;
+            EXPECT_EQ(bit, valid ? 1u : 0u) << label << " bitpacked mismatch at " << i;
+        }
+        EXPECT_EQ(*f.count_contains_sequence(qseq), expected_valid) << label;
+        if (filter_bits >= (1ULL << 19)) {
+            const uint64_t fp = *f.count_contains_sequence(neg);
+            EXPECT_LT(
+                static_cast<double>(fp) / static_cast<double>(neg.size() - Cfg::k + 1), 0.01
+            ) << label;
+        }
+    };
+
+    // Every s-mer key layout: packed H=1..4 and one address per byte for H=8.
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 1, 256, cusbf::DnaAlphabet, 25, false, false, true>>(
+        "wide H=1 spill", 1ULL << 19
+    );
+    verify_cfg.template operator()<Wide>("wide H=2 spill", 1ULL << 19);
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 2, 256, cusbf::DnaAlphabet, 0, false, false, true>>(
+        "wide H=2 noSpill", 1ULL << 20
+    );
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 3, 256, cusbf::DnaAlphabet, 25, false, false, true>>(
+        "wide H=3 spill", 1ULL << 20
+    );
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 4, 256, cusbf::DnaAlphabet, 25, false, false, true>>(
+        "wide H=4 spill", 1ULL << 20
+    );
+    verify_cfg.template operator()<
+        cusbf::Config<31, 23, 18, 8, 256, cusbf::DnaAlphabet, 25, false, false, true>>(
+        "wide H=8 spill", 1ULL << 20
+    );
+    verify_cfg.template operator()<cusbf::CanonicalConfig<31, 23, 18, 2, 256, 25, false, true>>(
+        "wide canonical H=2", 1ULL << 19
+    );
+    // 128-bit packed k-mers.
+    verify_cfg.template operator()<
+        cusbf::Config<51, 43, 18, 2, 256, cusbf::DnaAlphabet, 32, false, false, true>>(
+        "wide k=51", 1ULL << 19
+    );
+
+    // Non-grouped query path (s == k) and more runs per warp than the run queue holds (m == k).
+    verify_cfg.template operator()<
+        cusbf::Config<31, 31, 31, 4, 256, cusbf::DnaAlphabet, 0, false, false, true>>(
+        "wide non-grouped queue-overflow", 1ULL << 20
+    );
+
+    // Two choices on top of wide shards.
+    verify_cfg.template operator()<WideTwoChoice>("wide 2c H=2 spill", 1ULL << 19);
+    verify_cfg.template operator()<cusbf::CanonicalConfig<31, 23, 18, 2, 256, 25, true, true>>(
+        "wide 2c canonical H=2", 1ULL << 19
+    );
+
+    // One shard holds every k-mer.
+    verify_cfg.template operator()<Wide>("wide single-shard", 512ULL);
+    verify_cfg.template operator()<WideTwoChoice>("wide 2c single-shard", 512ULL);
+
+    // Same memory and same bits per block (~4 bpk on 100k random DNA k-mers): wide shards
+    // lower the FPR, and two choices lower it again.
+    {
+        using Narrow = cusbf::Config<31, 23, 18, 2>;
+        const std::string pos = make_random_dna(100'000, 2901);
+        const std::string neg_big = make_random_dna(1'000'000, 2902);
+        const uint64_t filter_bits = 400'000ULL;
+
+        cusbf::filter<Narrow> narrow(filter_bits, 144u);
+        cusbf::filter<Wide> wide(filter_bits, 288u);
+        cusbf::filter<WideTwoChoice> wide_two_choice(filter_bits, 288u);
+        ASSERT_TRUE(narrow.insert_sequence(pos).has_value());
+        ASSERT_TRUE(wide.insert_sequence(pos).has_value());
+        ASSERT_TRUE(wide_two_choice.insert_sequence(pos).has_value());
+
+        const uint64_t expected_pos = pos.size() - Narrow::k + 1;
+        EXPECT_EQ(*narrow.count_contains_sequence(pos), expected_pos);
+        EXPECT_EQ(*wide.count_contains_sequence(pos), expected_pos);
+        EXPECT_EQ(*wide_two_choice.count_contains_sequence(pos), expected_pos);
+
+        const uint64_t fp_narrow = *narrow.count_contains_sequence(neg_big);
+        const uint64_t fp_wide = *wide.count_contains_sequence(neg_big);
+        const uint64_t fp_wide_two_choice = *wide_two_choice.count_contains_sequence(neg_big);
+        EXPECT_LT(fp_wide, fp_narrow);
+        EXPECT_LT(fp_wide_two_choice, fp_wide);
+    }
+}

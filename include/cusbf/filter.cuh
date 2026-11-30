@@ -144,16 +144,17 @@ class filter {
 
    public:
     /**
-     * @brief One 256-bit filter block stored as an array of Config::blockWordCount words.
+     * @brief One shard: @ref Config::shardBlocks 256-bit filter blocks of
+     * Config::blockWordCount words each.
      *
      * Each shard is addressed as a unit: a minimizer hash selects the shard,
-     * and the s-mer-derived hashes set/test bits within it.
+     * and the s-mer-derived hashes set/test bits within one of its filter blocks.
      *
      * The struct is 32-byte aligned to enable vectorised loads via
      * @ref cusbf::detail::load256BitGlobalNC.
      */
     using block_type = filter_block<Config>;
-    /// Alias for @ref block_type (one 256-bit shard).
+    /// Alias for @ref block_type (one shard of @ref Config::shardBits bits).
     using Shard = block_type;
 
     static_assert(Config::blockWordCount == 4, "Filter only supports the fused 256-bit shard path");
@@ -169,8 +170,8 @@ class filter {
     /**
      * @brief Constructs a Filter with at least @p requestedFilterBits bits of storage.
      *
-     * Capacity is rounded up to whole 256-bit shards (32 bytes); non-power-of-two shard
-     * counts are supported via fast-range indexing (@c __umul64hi).
+     * Capacity is rounded up to whole shards of @ref Config::shardBits bits; non-power-of-two
+     * shard counts are supported via fast-range indexing (@c __umul64hi).
      *
      * @param requestedFilterBits Desired filter capacity in bits.
      * @param shardCapBits        Optional per-shard fill threshold at which k-mers spill
@@ -181,9 +182,9 @@ class filter {
         uint32_t shardCapBits = static_cast<uint32_t>(Config::shardCapBits)
     )
         : num_shards_(
-              std::max<uint64_t>(1, cuda::ceil_div(requestedFilterBits, Config::filterBlockBits))
+              std::max<uint64_t>(1, cuda::ceil_div(requestedFilterBits, Config::shardBits))
           ),
-          filter_bits_(num_shards_ * Config::filterBlockBits),
+          filter_bits_(num_shards_ * Config::shardBits),
           d_shards_(num_shards_) {
         set_shard_cap_bits(shardCapBits);
         CUSBF_UNWRAP(clear());
@@ -994,7 +995,7 @@ class filter {
      */
     [[nodiscard]] float load_factor() const {
         const auto* words = reinterpret_cast<const uint64_t*>(d_shards_.data());
-        const uint64_t totalWords = num_shards_ * Config::blockWordCount;
+        const uint64_t totalWords = num_shards_ * Config::shardWords;
         const uint64_t setBits = thrust::transform_reduce(
             thrust::device,
             thrust::counting_iterator<uint64_t>(0),
@@ -1031,21 +1032,24 @@ class filter {
      *
      * Lowering the cap at higher bits/k-mer budgets (>= 10 bpk) clips the convex FPR tail
      * of over-loaded shards by redirecting overflow to empty spill shards. The per-word
-     * concurrency ceiling scales alongside the cap with +32 bits of total headroom
-     * (clamped to [16, 62] bits per 64-bit word).
+     * concurrency ceiling scales alongside the cap with +32 bits of total headroom per
+     * filter block (clamped to [16, 62] bits per 64-bit word). The cap is clamped to
+     * 32-224 bits per filter block of the shard.
      */
     void set_shard_cap_bits(uint32_t cap_bits) noexcept {
-        const uint32_t clamped = std::clamp<uint32_t>(cap_bits, 32u, 224u);
+        constexpr auto blocks = static_cast<uint32_t>(Config::shardBlocks);
+        const uint32_t clamped = std::clamp<uint32_t>(cap_bits, 32u * blocks, 224u * blocks);
         shard_cap_bits_ = static_cast<int>(clamped);
-        const uint32_t ceil_bits = std::min<uint32_t>(clamped + 16u, 248u);
-        word_ceiling_ = static_cast<int>(std::clamp<uint32_t>(ceil_bits, 48u, 248u));
+        const uint32_t ceil_bits = std::min<uint32_t>(clamped + 16u * blocks, 248u * blocks);
+        word_ceiling_ =
+            static_cast<int>(std::clamp<uint32_t>(ceil_bits, 48u * blocks, 248u * blocks));
     }
 
    private:
     uint64_t num_shards_{};
     uint64_t filter_bits_{};
     int shard_cap_bits_{static_cast<int>(Config::shardCapBits)};
-    int word_ceiling_{static_cast<int>(Config::shardCapBits + 16u)};
+    int word_ceiling_{static_cast<int>(Config::shardCapBits + 16u * Config::shardBlocks)};
 
     detail::DeviceShardBuffer<block_type> d_shards_;
     mutable detail::FastxPipelineState fastx_state_;

@@ -29,6 +29,41 @@ template <typename Config>
     return cuda::ceil_div(tile_symbols, dense_packed_symbols_per_word<Config>());
 }
 
+/// @brief True when the loaded words @p w of a wide shard carry its full flag.
+template <typename Config>
+[[nodiscard]] __device__ __forceinline__ bool shard_words_full(const uint64_t* w) {
+    uint64_t flags = 0;
+    _Pragma("unroll")
+    for (uint32_t i = Config::blockWordCount - 1; i < Config::shardWords;
+         i += Config::blockWordCount) {
+        flags |= w[i];
+    }
+    return (flags & filter_block<Config>::fullFlag) != 0;
+}
+
+/// @brief Set data bits among the loaded words @p w of a wide shard, flagged full or not.
+template <typename Config>
+[[nodiscard]] __device__ __forceinline__ int shard_words_popcount(const uint64_t* w) {
+    int bits = 0;
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < Config::shardWords; ++i) {
+        const bool flag_word = i % Config::blockWordCount == Config::blockWordCount - 1;
+        bits += cuda::std::popcount(flag_word ? (w[i] & ~filter_block<Config>::fullFlag) : w[i]);
+    }
+    return bits;
+}
+
+/// @brief Flags a wide shard full in each of its filter blocks, so a query sees the flag
+/// in whichever block it loads.
+template <typename Config>
+__device__ __forceinline__ void flag_shard_full(uint64_t* words) {
+    _Pragma("unroll")
+    for (uint32_t i = Config::blockWordCount - 1; i < Config::shardWords;
+         i += Config::blockWordCount) {
+        atomicOrWord(&words[i], filter_block<Config>::fullFlag);
+    }
+}
+
 /// @brief Query output sink: one byte per k-mer (1 = present, 0 = absent).
 struct ByteQuerySink {
     uint8_t* output;
@@ -288,8 +323,11 @@ __device__ __forceinline__ void query_spill_chains(
             const uint64_t shard = filter_ref<Config>::spill_shard_index(
                 kmer[0], entry >> index_bits, level, num_shards
             );
-            uint64_t w[4];
+            uint64_t w[Config::shardWords];
             load_shard_words4<Config>(shards, shard, w);
+            if constexpr (Config::wideShards) {
+                load_shard_words4<Config>(shards, shard, w + 4, 1);
+            }
             const bool present = filter_ref<Config>::sectorized_contains_packed_kmer(kmer[0], w);
             if (!present && level < Config::spillLevels &&
                 (w[3] & filter_block<Config>::fullFlag) != 0) {
@@ -401,15 +439,17 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
         SmerKeyWindow<Config, k_stride> smer_keys;
         consecutive_kmer_smer_keys<Config, k_stride>(kmers, smer_keys, &rc_first, &rc_last);
 
+        // shortcut: wide shards mux their words in registers on every GPU, give the
+        // scratchpad 16 rows if their positive queries matter on Hopper.
 #if __CUDA_ARCH__ == 900
         // On Hopper (sm_90: 256 KB unified L1/smem, half-rate INT32 ALU), offload 4/8-to-1
         // word muxing on positive queries onto the idle MIO/LDS pipe via a bank-conflict-free
         // transposed scratchpad without adding an extra block barrier.
-        constexpr bool use_smem_word_mux = (Config::hashCount <= 3);
+        constexpr bool use_smem_word_mux = !Config::wideShards && (Config::hashCount <= 3);
 #elif __CUDA_ARCH__ >= 1000
         // On Blackwell (sm_100+), H=3 positive queries saturate ALU Heavy (>82%) while LSU is
         // ~15% utilized; lazy smem word mux offloads H=3 word selection onto idle LDS.
-        constexpr bool use_smem_word_mux = (Config::hashCount == 3);
+        constexpr bool use_smem_word_mux = !Config::wideShards && (Config::hashCount == 3);
 #else
         constexpr bool use_smem_word_mux = false;
 #endif
@@ -419,8 +459,14 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
         const uint32_t lane = threadIdx.x & 31u;
 
         auto test_shard_one = [&](uint64_t shard, uint32_t group, bool& is_full) -> uint32_t {
-            uint64_t w[4];
-            load_shard_words4<Config>(shards, shard, w);
+            uint64_t w[Config::shardWords];
+            // A wide shard loads the block of the s-mer all k-mers of the stride share
+            // first: most absent k-mers miss there and never touch the other block.
+            uint32_t first_block = 0;
+            if constexpr (Config::wideShards) {
+                first_block = filter_block<Config>::smerBlock(smer_keys[k_stride - 1]);
+            }
+            load_shard_words4<Config>(shards, shard, w, first_block);
             is_full = (w[3] & filter_block<Config>::fullFlag) != 0;
             auto smer_hit = [&](typename filter_block<Config>::smer_key key) -> bool {
                 if constexpr (use_smem_word_mux) {
@@ -456,12 +502,28 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                         return (hits & 1u) != 0u;
                     }
                 } else {
-                    return filter_ref<Config>::smer_bits_set(key, w);
+                    if constexpr (Config::wideShards) {
+                        return filter_ref<Config>::smer_bits_set_shard(key, w, first_block);
+                    } else {
+                        return filter_ref<Config>::smer_bits_set(key, w);
+                    }
                 }
             };
             uint32_t alive = group;
             constexpr bool lazy_smem_mux = use_smem_word_mux && (Config::hashCount >= 2);
-            if constexpr (lazy_smem_mux) {
+            if constexpr (Config::wideShards) {
+                // The other block's words are set on every path: a register set on some
+                // paths only stays live from kernel entry.
+                _Pragma("unroll")
+                for (uint32_t i = 0; i < 4; ++i) {
+                    w[4 + i] = w[i];
+                }
+                if (!filter_ref<Config>::smer_bits_set(smer_keys[k_stride - 1], w)) {
+                    alive = 0u;
+                } else {
+                    load_shard_words4<Config>(shards, shard, w + 4, first_block ^ 1u);
+                }
+            } else if constexpr (lazy_smem_mux) {
                 // For H >= 2, most negative queries miss on the first common s-mer (~93% at
                 // 26% fill), so testing it in registers skips all 8 shared-memory word stores.
                 if (!filter_ref<Config>::smer_bits_set(smer_keys[k_stride - 1], w)) {
@@ -486,7 +548,8 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                 warp_shards[warp][6][lane] = static_cast<uint32_t>(w[3]);
                 warp_shards[warp][7][lane] = static_cast<uint32_t>(w[3] >> 32);
             }
-            constexpr uint32_t first_loop_p = lazy_smem_mux ? k_stride : (k_stride - 1u);
+            constexpr uint32_t first_loop_p =
+                (lazy_smem_mux || Config::wideShards) ? k_stride : (k_stride - 1u);
             _Pragma("unroll")
             for (uint32_t p = first_loop_p; p < span; ++p) {
                 if (alive == 0u) {
@@ -564,8 +627,11 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                             pack_kmer_from_tile<Config, Config::m>(sequence_tile, pos);
                         const uint64_t shard =
                             filter_ref<Config>::packed_mmer_shard_index(mmer, num_shards);
-                        uint64_t w[4];
+                        uint64_t w[Config::shardWords];
                         load_shard_words4<Config>(shards, shard, w);
+                        if constexpr (Config::wideShards) {
+                            load_shard_words4<Config>(shards, shard, w + 4, 1);
+                        }
                         const bool present =
                             filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, s, w);
                         if (present) {
@@ -574,8 +640,11 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                             const bool full_a = (w[3] & filter_block<Config>::fullFlag) != 0;
                             const uint64_t alt_shard =
                                 filter_ref<Config>::packed_mmer_alt_shard_index(mmer, num_shards);
-                            uint64_t wb[4];
+                            uint64_t wb[Config::shardWords];
                             load_shard_words4<Config>(shards, alt_shard, wb);
+                            if constexpr (Config::wideShards) {
+                                load_shard_words4<Config>(shards, alt_shard, wb + 4, 1);
+                            }
                             if (filter_ref<Config>::sectorized_contains_smer_keys(
                                     smer_keys, s, wb
                                 )) {
@@ -606,8 +675,11 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
             const uint64_t mmer =
                 extractPackedSubwindow<Config, Config::m, Config::k>(kmers[s], mmer_offsets[s]);
             const uint64_t shard = filter_ref<Config>::packed_mmer_shard_index(mmer, num_shards);
-            uint64_t w[4];
+            uint64_t w[Config::shardWords];
             load_shard_words4<Config>(shards, shard, w);
+            if constexpr (Config::wideShards) {
+                load_shard_words4<Config>(shards, shard, w + 4, 1);
+            }
             const bool present = filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, s, w);
             if (present) {
                 hit_mask |= 1u << s;
@@ -615,8 +687,11 @@ __device__ __forceinline__ void contains_kmers_from_symbol_tile(
                 const bool full_a = (w[3] & filter_block<Config>::fullFlag) != 0;
                 const uint64_t alt_shard =
                     filter_ref<Config>::packed_mmer_alt_shard_index(mmer, num_shards);
-                uint64_t wb[4];
+                uint64_t wb[Config::shardWords];
                 load_shard_words4<Config>(shards, alt_shard, wb);
+                if constexpr (Config::wideShards) {
+                    load_shard_words4<Config>(shards, alt_shard, wb + 4, 1);
+                }
                 if (filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, s, wb)) {
                     hit_mask |= 1u << s;
                 } else if (full_a && (wb[3] & filter_block<Config>::fullFlag) != 0) {
@@ -711,6 +786,56 @@ __device__ __forceinline__ uint64_t insert_shard_index(
     return shard | kUncappedShard;
 }
 
+/// @brief @ref insert_shard_index for wide shards (@ref Config::wideShards): the same steps
+/// over the words of every filter block of the shard.
+template <typename Config, typename TileElem, typename Keys>
+    requires Config::wideShards
+__device__ __forceinline__ uint64_t insert_shard_index(
+    filter_block<Config>* shards,
+    uint64_t num_shards,
+    uint64_t primary_shard,
+    const TileElem* sequence_tile,
+    uint64_t kmer_tile_offset,
+    uint32_t anchor_offset,
+    const Keys& smer_keys,
+    uint32_t smer_offset,
+    bool& primary_open,
+    int shard_cap_bits = static_cast<int>(Config::shardCapBits)
+) {
+    uint64_t shard = primary_shard;
+    primary_open = Config::spillLevels == 0;
+    packed_kmer_t<Config> kmer{};
+    bool have_kmer = false;
+    _Pragma("unroll")
+    for (uint32_t level = 1; level <= Config::spillLevels; ++level) {
+        uint64_t* words = shards[shard].words;
+        uint64_t w[Config::shardWords];
+        load_shard_words_coherent<Config>(words, w);
+        if (!shard_words_full<Config>(w)) {
+            const int bits = shard_words_popcount<Config>(w);
+            // Level-1 spill shards allow +24 bits over a tight primary cap before cascading to
+            // level 2.
+            constexpr int blocks = static_cast<int>(Config::shardBlocks);
+            const int level_cap =
+                (level == 1u) ? shard_cap_bits : min(shard_cap_bits + 24 * blocks, 160 * blocks);
+            if (bits < level_cap) {
+                primary_open = level == 1;
+                return shard;
+            }
+            flag_shard_full<Config>(words);
+        }
+        if (filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, smer_offset, w)) {
+            return shard;
+        }
+        if (!have_kmer) {
+            kmer = pack_kmer_from_tile<Config, Config::k>(sequence_tile, kmer_tile_offset);
+            have_kmer = true;
+        }
+        shard = filter_ref<Config>::spill_shard_index(kmer, anchor_offset, level, num_shards);
+    }
+    return shard | kUncappedShard;
+}
+
 /**
  * @brief Pass 1+ shard selector for two-choice mode when both primary choices were refused
  * or a warp exceeded @ref RunQueue capacity.
@@ -776,6 +901,76 @@ __device__ __forceinline__ uint64_t insert_shard_index_two_choice(
                 return shard;
             }
             atomicOrWord(&words[3], flag);
+        }
+        if (filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, smer_offset, w)) {
+            return shard;
+        }
+        shard = filter_ref<Config>::spill_shard_index(kmer, anchor_offset, 2u, num_shards);
+    }
+    return shard | kUncappedShard;
+}
+
+/// @brief @ref insert_shard_index_two_choice for wide shards (@ref Config::wideShards): the
+/// same steps over the words of every filter block of the shard.
+template <typename Config, typename TileElem, typename Keys>
+    requires Config::wideShards
+__device__ __forceinline__ uint64_t insert_shard_index_two_choice(
+    filter_block<Config>* shards,
+    uint64_t num_shards,
+    uint64_t primary_a,
+    uint64_t primary_b,
+    const TileElem* sequence_tile,
+    uint64_t kmer_tile_offset,
+    uint32_t anchor_offset,
+    const Keys& smer_keys,
+    uint32_t smer_offset,
+    int shard_cap_bits = static_cast<int>(Config::shardCapBits)
+) {
+    uint64_t wa[Config::shardWords];
+    uint64_t wb[Config::shardWords];
+    load_shard_words_coherent<Config>(shards[primary_a].words, wa);
+    load_shard_words_coherent<Config>(shards[primary_b].words, wb);
+    if (filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, smer_offset, wa)) {
+        return primary_a;
+    }
+    if (filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, smer_offset, wb)) {
+        return primary_b;
+    }
+    const int pop_a = shard_words_popcount<Config>(wa);
+    const int pop_b = shard_words_popcount<Config>(wb);
+    if constexpr (Config::spillLevels == 0) {
+        return ((pop_a <= pop_b) ? primary_a : primary_b) | kUncappedShard;
+    }
+    const bool full_a = shard_words_full<Config>(wa);
+    const bool full_b = shard_words_full<Config>(wb);
+    const bool ok_a = !full_a && (pop_a < shard_cap_bits);
+    const bool ok_b = !full_b && (pop_b < shard_cap_bits);
+    if (ok_a || ok_b) {
+        if (ok_a && ok_b) {
+            return (pop_a <= pop_b) ? primary_a : primary_b;
+        }
+        return ok_a ? primary_a : primary_b;
+    }
+    if (!full_a) {
+        flag_shard_full<Config>(shards[primary_a].words);
+    }
+    if (!full_b) {
+        flag_shard_full<Config>(shards[primary_b].words);
+    }
+    const auto kmer = pack_kmer_from_tile<Config, Config::k>(sequence_tile, kmer_tile_offset);
+    uint64_t shard = filter_ref<Config>::spill_shard_index(kmer, anchor_offset, 1u, num_shards);
+    if constexpr (Config::spillLevels == 2) {
+        uint64_t* words = shards[shard].words;
+        uint64_t w[Config::shardWords];
+        load_shard_words_coherent<Config>(words, w);
+        if (!shard_words_full<Config>(w)) {
+            const int bits = shard_words_popcount<Config>(w);
+            constexpr int blocks = static_cast<int>(Config::shardBlocks);
+            const int level_cap = min(shard_cap_bits + 24 * blocks, 160 * blocks);
+            if (bits < level_cap) {
+                return shard;
+            }
+            flag_shard_full<Config>(words);
         }
         if (filter_ref<Config>::sectorized_contains_smer_keys(smer_keys, smer_offset, w)) {
             return shard;
@@ -892,6 +1087,81 @@ __device__ __forceinline__ bool apply_run_loaded(
     return true;
 }
 
+/// @brief @ref apply_run_loaded for wide shards (@ref Config::wideShards): the same steps
+/// over the words of every filter block of the shard.
+template <typename Config>
+    requires Config::wideShards
+__device__ __forceinline__ bool apply_run_loaded(
+    uint64_t* words,
+    uint64_t (&w)[Config::shardWords],
+    const uint64_t* masks,
+    int shard_ceiling
+) {
+    constexpr uint64_t flag = filter_block<Config>::fullFlag;
+#if __CUDA_ARCH__ >= 900
+    constexpr uint32_t cas_width = 2;
+#else
+    constexpr uint32_t cas_width = 1;
+#endif
+    constexpr uint32_t num_words = Config::shardWords;
+    uint32_t pending = 0;
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < num_words; ++i) {
+        pending |= ((masks[i] & ~w[i]) != 0 ? 1u : 0u) << i;
+    }
+    const int word_ceiling =
+        min((shard_ceiling + 4 * static_cast<int>(num_words)) / static_cast<int>(num_words), 62);
+    while (pending != 0) {
+        int set_bits = 0;
+        int max_word = 0;
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < num_words; ++i) {
+            const bool flag_word = i % Config::blockWordCount == Config::blockWordCount - 1;
+            const int bits =
+                cuda::std::popcount((w[i] | masks[i]) & ~(flag_word ? flag : uint64_t{0}));
+            set_bits += bits;
+            max_word = max(max_word, bits);
+        }
+        if (set_bits > shard_ceiling || max_word > word_ceiling) {
+            flag_shard_full<Config>(words);
+            return false;
+        }
+        // All compare-and-swaps go out before any result is read: one round trip per try.
+        // A word not sent reads back unchanged. A result set on some paths only would keep
+        // its register live from kernel entry.
+        uint64_t seen[num_words];
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < num_words; i += cas_width) {
+            _Pragma("unroll")
+            for (uint32_t j = 0; j < cas_width; ++j) {
+                seen[i + j] = w[i + j];
+            }
+            if (((pending >> i) & ((1u << cas_width) - 1)) != 0) {
+                cas_words<cas_width>(&words[i], &w[i], &masks[i], &seen[i]);
+            }
+        }
+        // A failed swap wrote none of its words, so all of them go again.
+        uint32_t retry = 0;
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < num_words; i += cas_width) {
+            bool failed = false;
+            _Pragma("unroll")
+            for (uint32_t j = 0; j < cas_width; ++j) {
+                failed |= seen[i + j] != w[i + j];
+            }
+            if (failed) {
+                _Pragma("unroll")
+                for (uint32_t j = 0; j < cas_width; ++j) {
+                    w[i + j] = seen[i + j];
+                    retry |= ((masks[i + j] & ~w[i + j]) != 0 ? 1u : 0u) << (i + j);
+                }
+            }
+        }
+        pending = retry;
+    }
+    return true;
+}
+
 template <typename Config>
 __device__ __forceinline__ bool apply_run(
     filter_block<Config>* shards,
@@ -908,6 +1178,39 @@ __device__ __forceinline__ bool apply_run(
     if ((shard & kUncappedShard) != 0) {
         _Pragma("unroll")
         for (uint32_t i = 0; i < 4; ++i) {
+            if ((masks[i] & ~w[i]) != 0) {
+                atomicOrWord(&words[i], masks[i]);
+            }
+        }
+        return true;
+    }
+    return apply_run_loaded<Config>(words, w, masks, shard_ceiling);
+}
+
+/// @brief @ref apply_run for wide shards (@ref Config::wideShards): the same steps
+/// over the words of every filter block of the shard.
+template <typename Config>
+    requires Config::wideShards
+__device__ __forceinline__ bool apply_run(
+    filter_block<Config>* shards,
+    uint64_t shard,
+    const uint64_t* masks,
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u * Config::shardBlocks)
+) {
+    uint64_t any_mask = 0;
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < Config::shardWords; ++i) {
+        any_mask |= masks[i];
+    }
+    if (any_mask == 0) {
+        return true;
+    }
+    uint64_t* words = shards[shard & ~kUncappedShard].words;
+    uint64_t w[Config::shardWords];
+    load_shard_words_coherent<Config>(words, w);
+    if ((shard & kUncappedShard) != 0) {
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < Config::shardWords; ++i) {
             if ((masks[i] & ~w[i]) != 0) {
                 atomicOrWord(&words[i], masks[i]);
             }
@@ -1015,20 +1318,118 @@ __device__ __forceinline__ bool apply_run_two_choice(
     }
 }
 
+/// @brief @ref apply_run_two_choice for wide shards (@ref Config::wideShards): the same steps
+/// over the words of every filter block of the shard.
+template <typename Config>
+    requires Config::wideShards
+__device__ __forceinline__ bool apply_run_two_choice(
+    filter_block<Config>* shards,
+    uint64_t shard_a,
+    uint64_t shard_b,
+    const uint64_t* masks,
+    int shard_cap_bits,
+    int shard_ceiling
+) {
+    uint64_t any_mask = 0;
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < Config::shardWords; ++i) {
+        any_mask |= masks[i];
+    }
+    if (any_mask == 0) {
+        return true;
+    }
+    uint64_t* words_a = shards[shard_a].words;
+    uint64_t* words_b = shards[shard_b].words;
+    uint64_t wa[Config::shardWords];
+    uint64_t wb[Config::shardWords];
+    load_shard_words_coherent<Config>(words_a, wa);
+    load_shard_words_coherent<Config>(words_b, wb);
+
+    int new_a = 0;
+    int new_b = 0;
+    _Pragma("unroll")
+    for (uint32_t i = 0; i < Config::shardWords; ++i) {
+        new_a += cuda::std::popcount(masks[i] & ~wa[i]);
+        new_b += cuda::std::popcount(masks[i] & ~wb[i]);
+    }
+    if (new_a == 0 || new_b == 0) {
+        return true;
+    }
+
+    const int pop_a = shard_words_popcount<Config>(wa);
+    const int pop_b = shard_words_popcount<Config>(wb);
+
+    if constexpr (Config::spillLevels == 0) {
+        const bool pick_a = (pop_a + 2 * new_a) <= (pop_b + 2 * new_b);
+        uint64_t* words = pick_a ? words_a : words_b;
+        const uint64_t* w = pick_a ? wa : wb;
+        _Pragma("unroll")
+        for (uint32_t i = 0; i < Config::shardWords; ++i) {
+            if ((masks[i] & ~w[i]) != 0) {
+                atomicOrWord(&words[i], masks[i]);
+            }
+        }
+        return true;
+    }
+
+    const bool full_a = shard_words_full<Config>(wa);
+    const bool full_b = shard_words_full<Config>(wb);
+    const bool ok_a = !full_a && (pop_a < shard_cap_bits);
+    const bool ok_b = !full_b && (pop_b < shard_cap_bits);
+
+    if (!ok_a && !ok_b) {
+        if (!full_a) {
+            flag_shard_full<Config>(words_a);
+        }
+        if (!full_b) {
+            flag_shard_full<Config>(words_b);
+        }
+        return false;
+    }
+
+    const bool prefer_a = ok_a && (!ok_b || (pop_a + 2 * new_a) <= (pop_b + 2 * new_b));
+    if (prefer_a) {
+        if (apply_run_loaded<Config>(words_a, wa, masks, shard_ceiling)) {
+            return true;
+        }
+        if (ok_b && apply_run_loaded<Config>(words_b, wb, masks, shard_ceiling)) {
+            return true;
+        }
+        if (!full_b) {
+            flag_shard_full<Config>(words_b);
+        }
+        return false;
+    } else {
+        if (apply_run_loaded<Config>(words_b, wb, masks, shard_ceiling)) {
+            return true;
+        }
+        if (ok_a && apply_run_loaded<Config>(words_a, wa, masks, shard_ceiling)) {
+            return true;
+        }
+        if (!full_a) {
+            flag_shard_full<Config>(words_a);
+        }
+        return false;
+    }
+}
+
 /**
- * @brief Shared memory in which the lanes of a warp accumulate per-run 256-bit Bloom masks.
+ * @brief Shared memory in which the lanes of a warp accumulate the per-run Bloom masks of
+ * one shard.
  *
- * Each run slot holds one target shard, an 8 x 49 bank-skewed array of 32-bit mask words
- * (zero bank conflicts during apply_run loads and 8-way bank spread during shared atomicOr
- * accumulation), and a per-slot refusal flag (~17 KB/block across 8 warps).
+ * Each run slot holds one target shard, a bank-skewed array of 32-bit mask words, 8 rows
+ * per filter block (zero bank conflicts during apply_run loads and 8-way bank spread
+ * during shared atomicOr accumulation), and a per-slot refusal flag. Wide shards hold
+ * fewer runs, which keeps the block at 17-21 KB across 8 warps either way.
  */
-template <bool TwoChoice = false>
+template <typename Config>
 struct RunQueue {
-    static constexpr uint32_t capacity = TwoChoice ? 36 : 48;
+    static constexpr uint32_t capacity = Config::wideShards ? 32 : (Config::twoChoice ? 36 : 48);
     static constexpr uint32_t maskStride = capacity + 1;
+    static constexpr uint32_t maskRows = 2 * Config::shardWords;
     uint64_t shard[capacity];
-    uint64_t alt_shard[TwoChoice ? capacity : 1];
-    uint32_t masks32[8][maskStride];
+    uint64_t alt_shard[Config::twoChoice ? capacity : 1];
+    uint32_t masks32[maskRows][maskStride];
     uint32_t refused[capacity];
 };
 
@@ -1039,39 +1440,43 @@ struct RunQueue {
 template <typename Config, uint32_t k_stride>
 union InsertScratch {
     BlockAnchorRanks<Config, k_stride> anchor_ranks;
-    RunQueue<Config::twoChoice> run_queues[Config::cudaBlockSize / 32];
+    RunQueue<Config> run_queues[Config::cudaBlockSize / 32];
 };
 
 /// @brief Sets the Bloom bit(s) of one s-mer directly in a warp run slot via shared atomicOr.
-template <typename Config, uint32_t MaskStride>
+template <typename Config, uint32_t Rows, uint32_t MaskStride>
 __device__ __forceinline__ void set_smer_bits_smem(
-    uint32_t (&masks32)[8][MaskStride],
+    uint32_t (&masks32)[Rows][MaskStride],
     uint32_t slot,
     typename filter_block<Config>::smer_key key
 ) {
     using block = filter_block<Config>;
+    // First mask row of the filter block that holds the s-mer.
+    const uint32_t base = 2u * Config::blockWordCount * block::smerBlock(key);
     if constexpr (Config::hashCount == 1) {
         const uint32_t addr = block::template sectorizedBitAddress<0>(key);
-        atomicOr(&masks32[addr >> 5][slot], uint32_t{1} << (addr & 31u));
+        atomicOr(&masks32[base + (addr >> 5)][slot], uint32_t{1} << (addr & 31u));
     } else if constexpr (Config::hashCount == 2) {
         const uint32_t a0 = block::template sectorizedBitAddress<0>(key);
         const uint32_t a1 = block::template sectorizedBitAddress<1>(key);
-        atomicOr(&masks32[a0 >> 5][slot], uint32_t{1} << (a0 & 31u));
-        atomicOr(&masks32[4u + (a1 >> 5)][slot], uint32_t{1} << (a1 & 31u));
+        atomicOr(&masks32[base + (a0 >> 5)][slot], uint32_t{1} << (a0 & 31u));
+        atomicOr(&masks32[base + 4u + (a1 >> 5)][slot], uint32_t{1} << (a1 & 31u));
     } else if constexpr (Config::hashCount == 3) {
         const uint32_t a0 = block::template sectorizedBitAddress<0>(key);
         const uint32_t a1 = block::template sectorizedBitAddress<1>(key);
         const uint32_t a2 = block::template sectorizedBitAddress<2>(key);
-        atomicOr(&masks32[a0 >> 5][slot], uint32_t{1} << (a0 & 31u));
-        atomicOr(&masks32[4u + (a1 >> 5)][slot], uint32_t{1} << (a1 & 31u));
-        atomicOr(&masks32[a2 >> 5][slot], uint32_t{1} << (a2 & 31u));
+        atomicOr(&masks32[base + (a0 >> 5)][slot], uint32_t{1} << (a0 & 31u));
+        atomicOr(&masks32[base + 4u + (a1 >> 5)][slot], uint32_t{1} << (a1 & 31u));
+        atomicOr(&masks32[base + (a2 >> 5)][slot], uint32_t{1} << (a2 & 31u));
     } else {
         forEachHashIndex<Config>(
             [&]<uint64_t HashIndex>(std::integral_constant<uint64_t, HashIndex>) {
                 constexpr uint32_t word64 =
                     static_cast<uint32_t>(HashIndex % Config::blockWordCount);
                 const uint32_t bit64 = block::template sectorizedBitAddress<HashIndex>(key);
-                atomicOr(&masks32[word64 * 2u + (bit64 >> 5)][slot], uint32_t{1} << (bit64 & 31u));
+                atomicOr(
+                    &masks32[base + word64 * 2u + (bit64 >> 5)][slot], uint32_t{1} << (bit64 & 31u)
+                );
             }
         );
     }
@@ -1093,14 +1498,14 @@ __device__ __forceinline__ uint32_t insert_runs(
     const uint64_t* targets,
     const SmerKeyWindow<Config, k_stride>& smer_keys,
     uint32_t todo,
-    RunQueue<Config::twoChoice>& queue,
-    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u),
+    RunQueue<Config>& queue,
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u * Config::shardBlocks),
     const uint64_t* alt_targets = nullptr,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits)
 ) {
     constexpr uint32_t full_warp = 0xFFFFFFFFu;
     constexpr uint32_t span = Config::findereSpan;
-    constexpr uint32_t queue_cap = RunQueue<Config::twoChoice>::capacity;
+    constexpr uint32_t queue_cap = RunQueue<Config>::capacity;
     const uint32_t lane = threadIdx.x & 31u;
 
     const uint64_t prev_lane_last = __shfl_up_sync(full_warp, targets[k_stride - 1], 1);
@@ -1176,7 +1581,7 @@ __device__ __forceinline__ uint32_t insert_runs(
 
     for (uint32_t entry = lane; entry < batch_count; entry += 32u) {
         _Pragma("unroll")
-        for (uint32_t w = 0; w < 8u; ++w) {
+        for (uint32_t w = 0; w < RunQueue<Config>::maskRows; ++w) {
             queue.masks32[w][entry] = 0u;
         }
         queue.refused[entry] = 0u;
@@ -1237,9 +1642,9 @@ __device__ __forceinline__ uint32_t insert_runs(
     __syncwarp();
 
     for (uint32_t entry = lane; entry < batch_count; entry += 32u) {
-        uint64_t masks[4];
+        uint64_t masks[Config::shardWords];
         _Pragma("unroll")
-        for (uint32_t w = 0; w < 4u; ++w) {
+        for (uint32_t w = 0; w < Config::shardWords; ++w) {
             const uint64_t lo = queue.masks32[2u * w][entry];
             const uint64_t hi = queue.masks32[2u * w + 1u][entry];
             masks[w] = lo | (hi << 32);
@@ -1292,7 +1697,7 @@ __device__ __forceinline__ void insert_kmers_from_symbol_tile(
     uint64_t num_shards,
     InsertScratch<Config, k_stride>& scratch,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits),
-    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u * Config::shardBlocks)
 ) {
     // Lanes past the block's k-mers insert nothing but still join the warp collectives.
     const uint32_t thread_offset = threadIdx.x * k_stride;
@@ -1548,9 +1953,25 @@ inline constexpr uint32_t kInsertTargetThreadsPerSM =
         (Config::hashCount <= 2 && Config::findereSpan <= 16) ? 1280u : 1024u;
 #endif
 
+/// @brief Target resident threads per SM for wide-shard insert kernels. A run keeps eight
+/// shard words and eight mask words live, sixteen shard words with two choices, which
+/// takes the 80 regs of 3 blocks/SM; Hopper (sm_90) is faster at 4 blocks/SM with a few
+/// spilled bytes unless there are two choices.
+template <typename Config>
+inline constexpr uint32_t kWideInsertTargetThreadsPerSM =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    Config::twoChoice ? 768u : 1024u;
+#else
+    768u;
+#endif
+
+template <typename Config>
+inline constexpr uint32_t kInsertThreadsPerSM =
+    Config::wideShards ? kWideInsertTargetThreadsPerSM<Config> : kInsertTargetThreadsPerSM<Config>;
+
 template <typename Config>
 inline constexpr uint32_t kInsertMinBlocksPerSM =
-    (kInsertTargetThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize;
+    (kInsertThreadsPerSM<Config> + Config::cudaBlockSize - 1u) / Config::cudaBlockSize;
 
 /**
  * @brief Query kernel: one byte per k-mer (1 = present, 0 = absent or invalid).
@@ -1616,7 +2037,7 @@ __launch_bounds__(Config::cudaBlockSize, kInsertMinBlocksPerSM<Config>) void ins
     filter_block<Config>* shards,
     uint64_t num_shards,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits),
-    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u * Config::shardBlocks)
 ) {
     constexpr uint32_t k_stride = kInsertSequenceStride;
 
@@ -1739,7 +2160,7 @@ __launch_bounds__(Config::cudaBlockSize, kInsertMinBlocksPerSM<Config>) void ins
     filter_block<Config>* shards,
     uint64_t num_shards,
     int shard_cap_bits = static_cast<int>(Config::shardCapBits),
-    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u)
+    int shard_ceiling = static_cast<int>(Config::shardCapBits + 16u * Config::shardBlocks)
 ) {
     constexpr uint32_t k_stride = kInsertSequenceStride;
     constexpr uint64_t word_tile_capacity = dense_packed_insert_word_tile_capacity<Config>();

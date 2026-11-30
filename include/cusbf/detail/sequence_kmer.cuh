@@ -225,15 +225,21 @@ packed_kmer_smer_key(packed_kmer_t<Config> packed_kmer, uint64_t start) {
     return key;
 }
 
-/// @brief Loads four 64-bit shard words with 256-bit (sm_100+) or 128-bit vector loads.
+/// @brief Loads the four 64-bit words of filter block @p block of a shard with 256-bit
+/// (sm_100+) or 128-bit vector loads.
 template <typename Config>
-__device__ __forceinline__ void
-load_shard_words4(const filter_block<Config>* shards, uint64_t shard_index, uint64_t* w) {
+__device__ __forceinline__ void load_shard_words4(
+    const filter_block<Config>* shards,
+    uint64_t shard_index,
+    uint64_t* w,
+    uint32_t block = 0
+) {
+    const uint64_t* words = shards[shard_index].words + Config::blockWordCount * block;
 #if __CUDA_ARCH__ >= 1000
-    load256BitGlobalNC(shards[shard_index].words, w[0], w[1], w[2], w[3]);
+    load256BitGlobalNC(words, w[0], w[1], w[2], w[3]);
 #else
-    load128BitGlobalNC(shards[shard_index].words + 0, w[0], w[1]);
-    load128BitGlobalNC(shards[shard_index].words + 2, w[2], w[3]);
+    load128BitGlobalNC(words + 0, w[0], w[1]);
+    load128BitGlobalNC(words + 2, w[2], w[3]);
 #endif
 }
 
@@ -245,6 +251,17 @@ __device__ __forceinline__ void load_shard_words4_coherent(const uint64_t* words
     load128BitGlobal(words + 0, w[0], w[1]);
     load128BitGlobal(words + 2, w[2], w[3]);
 #endif
+}
+
+/// @brief Coherently loads all @ref Config::shardWords words of a mutable shard.
+template <typename Config>
+__device__ __forceinline__ void load_shard_words_coherent(const uint64_t* words, uint64_t* w) {
+    _Pragma("unroll")
+    for (uint32_t block = 0; block < Config::shardBlocks; ++block) {
+        load_shard_words4_coherent(
+            words + Config::blockWordCount * block, w + Config::blockWordCount * block
+        );
+    }
 }
 
 /// @brief True when a byte-sequence kernel uses the 8-base packed DNA cell tile.
@@ -994,17 +1011,21 @@ shfl_packed_kmer(uint32_t mask, PackedKmer128 val, int src_lane) {
 /// @brief Compact register window holding @c Config::findereSpan + Count - 1 s-mer keys.
 ///
 /// For @c H=1 (8-bit keys) and @c H=2 (16-bit keys), packs 4 or 2 keys per @c uint32_t so
-/// warp-shared findere uses 4x or 2x fewer shuffles and live registers.
+/// warp-shared findere uses 4x or 2x fewer shuffles and live registers. A wide shard's
+/// @c H=1 keys carry a block select bit and take 16 bits.
 template <typename Config, uint32_t Count>
 struct SmerKeyWindow {
     using block_type = filter_block<Config>;
     using key_type = typename block_type::smer_key;
     static constexpr uint32_t span = Config::findereSpan;
     static constexpr uint32_t total = span + Count - 1;
-    static constexpr uint32_t keys_per_word =
-        (block_type::packedKeys && Config::hashCount == 1 && Count % 4 == 0)   ? 4u
-        : (block_type::packedKeys && Config::hashCount == 2 && Count % 2 == 0) ? 2u
-                                                                               : 1u;
+    static constexpr uint32_t packed_key_bits = !block_type::packedKeys ? 32u
+                                                : (Config::hashCount == 1 && !Config::wideShards)
+                                                    ? 8u
+                                                    : (Config::hashCount <= 2 ? 16u : 32u);
+    static constexpr uint32_t keys_per_word = (packed_key_bits == 8 && Count % 4 == 0)    ? 4u
+                                              : (packed_key_bits == 16 && Count % 2 == 0) ? 2u
+                                                                                          : 1u;
     static constexpr uint32_t key_bits = 32u / keys_per_word;
     static constexpr uint32_t local_words = Count / keys_per_word;
     static constexpr uint32_t total_words = (total + keys_per_word - 1) / keys_per_word;
