@@ -199,13 +199,47 @@ inline void cuda_abort_on_error(
 
 namespace detail {
 
+// Host-only unwrap helpers. Used both as the success path of CUSBF_TRY and directly as the
+// parse-only expansion of CUSBF_TRY during NVCC's cicc device pass (which parses host code for
+// type-checking and kernel/lambda discovery without emitting it).
 template <typename T>
-[[nodiscard]] T try_unwrap_success(Result<T>& result) {
+    requires(!std::is_void_v<T>)
+inline T try_unwrap_success(Result<T>&& result) {
     return std::move(*result);
 }
 
-inline void try_unwrap_success(Result<void>& result) {
+template <typename T>
+    requires(!std::is_void_v<T>)
+inline T try_unwrap_success(const Result<T>& result) {
+    return *result;
+}
+
+inline void try_unwrap_success(const Result<void>& result) {
     (void)result;
+}
+
+template <typename T>
+    requires(!std::is_void_v<T>)
+inline T unwrap_result(Result<T>&& result) {
+    if (!result) {
+        throw std::runtime_error(result.error().message());
+    }
+    return std::move(*result);
+}
+
+template <typename T>
+    requires(!std::is_void_v<T>)
+inline T unwrap_result(const Result<T>& result) {
+    if (!result) {
+        throw std::runtime_error(result.error().message());
+    }
+    return *result;
+}
+
+inline void unwrap_result(const Result<void>& result) {
+    if (!result) {
+        throw std::runtime_error(result.error().message());
+    }
 }
 
 /// Copies @p error for propagation (avoids moving out of @c expected::error()).
@@ -236,31 +270,32 @@ cuda_try(cudaError_t error, std::source_location location = std::source_location
 
 }  // namespace cusbf
 
-/// @brief Propagates a @ref cusbf::Result failure from the enclosing function (GNU statement
-/// expression).
+/// @brief Propagates a @ref cusbf::Result failure from the enclosing host function.
 ///
 /// On failure, copies the error then returns @c cuda::std::unexpected<Error> (does not move out of
 /// the source @c expected). On success, yields the value for valued results, or nothing for
 /// @c Result<void>. Usable as a statement (@c CUSBF_TRY(expr);) or in initializers
 /// (@c auto x = CUSBF_TRY(expr);).
-#define CUSBF_TRY(expr)                                                     \
-    ({                                                                      \
-        auto _cusbf_result = (expr);                                        \
-        if (!_cusbf_result) {                                               \
-            return ::cusbf::detail::propagate_error(_cusbf_result.error()); \
-        }                                                                   \
-        ::cusbf::detail::try_unwrap_success(_cusbf_result);                 \
-    })
+///
+/// Uses a GNU statement expression on host compilation passes and a host-only parse stub during
+/// NVCC's @c cicc device pass so @c CUSBF_TRY works inside @c try/catch blocks without an IIFE.
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+    #define CUSBF_TRY(expr) ::cusbf::detail::try_unwrap_success((expr))
+#else
+    #define CUSBF_TRY(expr)                                                     \
+        ({                                                                      \
+            auto&& _cusbf_result = (expr);                                      \
+            if (!_cusbf_result) {                                               \
+                return ::cusbf::detail::propagate_error(_cusbf_result.error()); \
+            }                                                                   \
+            ::cusbf::detail::try_unwrap_success(                                \
+                std::forward<decltype(_cusbf_result)>(_cusbf_result)            \
+            );                                                                  \
+        })
+#endif
 
 /// @brief Unwraps a @ref cusbf::Result or throws @c std::runtime_error on failure (tests and apps).
-#define CUSBF_UNWRAP(expr)                                             \
-    ({                                                                 \
-        auto _cusbf_result = (expr);                                   \
-        if (!_cusbf_result) {                                          \
-            throw std::runtime_error(_cusbf_result.error().message()); \
-        }                                                              \
-        ::cusbf::detail::try_unwrap_success(_cusbf_result);            \
-    })
+#define CUSBF_UNWRAP(expr) ::cusbf::detail::unwrap_result((expr))
 
 /// @brief Checks a CUDA call and aborts on failure (destructors and RAII only).
 #define CUSBF_CUDA_ABORT(expr) ::cusbf::cuda_abort_on_error((expr))

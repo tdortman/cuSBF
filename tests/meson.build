@@ -6,6 +6,7 @@ test_exe = executable(
     'test-cusbf',
     [
         'test_bloom_filter.cu',
+        'test_error.cu',
         'test_fastx.cu',
         'test_fastx_chunk.cpp',
         'test_dense_record_batch.cpp',
